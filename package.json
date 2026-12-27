@@ -1,6 +1,6 @@
 {
   "name": "wallet-agent-ai",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Programmable wallet for AI agents on Radix network",
   "repository": {
     "type": "git",
