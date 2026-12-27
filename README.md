@@ -13,9 +13,10 @@ over your funds.
 
 The owner defines the rules. The agent operates within them. On-chain, always.
 
-> **v3.0 — new PolicyVault.** SDK 3.x works only with vaults created from the v3 package
-> (`package_rdx1pkt2x4g5897tvnr2z8ruzypqvvw6hue86as0c88tarfq7wscrxfmjp`). Vaults from v1/v2 are not
-> compatible: create a new vault and move your funds. See [Migrating from 2.x](#migrating-from-2x).
+> **v3.0 — new PolicyVault.** SDK 3.x works only with vaults created from the PolicyVault v3 package
+> (`package_rdx1pkt2x4g5897tvnr2z8ruzypqvvw6hue86as0c88tarfq7wscrxfmjp`, shown on-chain as
+> *Agent Wallet Ai Package V4.0*). Vaults from older packages are not compatible: create a new vault and
+> move your funds. See [Migrating from 2.x](#migrating-from-2x).
 
 **The agent CAN:**
 - ✓ Transfer any assert of the radix net.
