@@ -19,8 +19,8 @@
 // El pool interno (resource_pool / liquidity_pool) es donde van las TXs de swap
 // y donde se puede rastrear la liquidez. Son dos entidades distintas.
 // ─────────────────────────────────────────────────────────────────────────────
-import { KNOWN_POOLS_REGISTRY, getPool, KnownPool } from "../../known-pools.js";
-
+import { KNOWN_POOLS_REGISTRY, getPool } from "../../known-pools.js";
+import { orderTokens, requireBothAmounts } from "./gateway";
 
 import type {
   LiquidityProvider,
@@ -189,21 +189,9 @@ export class TwoPoolAdapter implements LiquidityProvider {
   }
 
   // ─── getPoolInfo ─────────────────────────────────────────────────────────
-  // Obtiene info del pool — primero de la caché local, si no del Gateway.
+  // Always from the ledger: the registry does not know the LP token of the pool.
 
   async getPoolInfo(poolAddress: string): Promise<TwoPoolInfo> {
-    const cached = getPool(poolAddress);
-    if (cached) return {
-      componentAddress: cached.address,
-      tokenAAddress:    cached.token0,
-      tokenBAddress:    cached.token1,
-      symbolA:          cached.token0.slice(-8),
-      symbolB:          cached.token1.slice(-8),
-      lpTokenAddress:   cached.resourcePool ?? "",
-      fee:              (cached.feeRateBps / 10000).toString(),
-      protocol:         (cached.protocol === "caviar" || cached.protocol === "caviar_quantaswap" ? "caviar" : "ociswap") as TwoPoolProtocol,
-      innerPoolAddress: cached.resourcePool ?? "",
-    };
     return fetchPoolInfo(poolAddress, this.gatewayUrl);
   }
 
@@ -236,11 +224,18 @@ export class TwoPoolAdapter implements LiquidityProvider {
     const BADGE_PLACEHOLDER_RESOURCE = "AGENT_BADGE_RESOURCE_ADDRESS";
     const BADGE_PLACEHOLDER_ID       = "AGENT_BADGE_LOCAL_ID";
 
-    if (!amountB || parseFloat(amountB) <= 0) {
-      throw new Error(
-        `TwoPool add_liquidity requiere ambos tokens. Proporciona tokenA (${amountA}) y tokenB con su amount.`
-      );
-    }
+    requireBothAmounts(amountA, amountB);
+
+    // Buckets go in the token order of the pool, whatever order the caller used.
+    const known = getPool(poolAddress);
+    const pool = known
+      ? { tokenX: known.token0, tokenY: known.token1 }
+      : await this.getPoolInfo(poolAddress).then((i) => ({ tokenX: i.tokenAAddress, tokenY: i.tokenBAddress }));
+    const { tokenX, amountX, tokenY, amountY } = orderTokens(
+      pool,
+      { token: tokenAAddress, amount: amountA },
+      { token: tokenBAddress, amount: amountB },
+    );
 
     const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
 CLONE_PROOF
@@ -251,8 +246,8 @@ CALL_METHOD
     Address("${vaultAddress}")
     "transfer_liquidity"
     Address("${poolAddress}")
-    Decimal("${amountA}")
-    Address("${tokenAAddress}")
+    Decimal("${amountX}")
+    Address("${tokenX}")
     "add liquidity token A"
     Proof("proof_a")
 ;
@@ -260,17 +255,17 @@ CALL_METHOD
     Address("${vaultAddress}")
     "transfer_liquidity"
     Address("${poolAddress}")
-    Decimal("${amountB}")
-    Address("${tokenBAddress}")
+    Decimal("${amountY}")
+    Address("${tokenY}")
     "add liquidity token B"
     Proof("agent_proof")
 ;
 TAKE_ALL_FROM_WORKTOP
-    Address("${tokenAAddress}")
+    Address("${tokenX}")
     Bucket("bucket_a")
 ;
 TAKE_ALL_FROM_WORKTOP
-    Address("${tokenBAddress}")
+    Address("${tokenY}")
     Bucket("bucket_b")
 ;
 CALL_METHOD
@@ -285,12 +280,11 @@ CALL_METHOD
     Expression("ENTIRE_WORKTOP")
 ;`;
 
-    const pool = getPool(poolAddress);
-    const protocolName = pool?.protocol ?? "twopool";
+    const protocolName = known?.protocol ?? "twopool";
 
     return {
       manifest,
-      description: `${protocolName} add_liquidity: ${amountA} tokenA + ${amountB} tokenB → LP tokens al vault`,
+      description: `${protocolName} add_liquidity: ${amountX} tokenA + ${amountY} tokenB → LP tokens al vault`,
     };
   }
 

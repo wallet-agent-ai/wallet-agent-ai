@@ -25,6 +25,7 @@ export interface LiquidityPosition {
   tokenB: string;             // symbol token B
   lpTokenAddress: string;     // resource address del LP token o NFT
   amount?: number;            // para fungibles
+  exactAmount?: string;       // full-precision amount, used to remove the whole position
   nftIds?: string[];          // para NFTs
   lpNftId?: string;           // primer NFT ID (para remove_liquidity)
   url?: string;               // enlace al DEX
@@ -191,6 +192,9 @@ console.log("=== unknownFungibles ===", unknownFungibles.map(r => r.resourceAddr
       tokenB: "LSULP",
       lpTokenAddress: LSULP_RESOURCE,
       amount: lsulp.amount,
+      exactAmount: lsulp.exactAmount,
+      // One position: the LSULP tokens plus the credit receipt needed to withdraw them.
+      lpNftId: balance.nfts.find(n => n.resourceAddress === CREDIT_RECEIPT_RESOURCE)?.ids?.[0],
       url: "https://caviar.fi/earn/lsu-pool",
     });
   }
@@ -224,6 +228,7 @@ console.log("=== unknownFungibles ===", unknownFungibles.map(r => r.resourceAddr
             tokenB: resolveTokenSymbol(knownPool.token1),
             lpTokenAddress: r.resourceAddress,
             amount: r.amount,
+            exactAmount: r.exactAmount,
             url: `${DEX_URL.defiPlaza}${knownPool.address}`,
           });
         }
@@ -243,6 +248,7 @@ console.log("=== unknownFungibles ===", unknownFungibles.map(r => r.resourceAddr
             tokenB: resolveTokenSymbol(knownPool.token1),
             lpTokenAddress: r.resourceAddress,
             amount: r.amount,
+            exactAmount: r.exactAmount,
             url: `${DEX_URL.caviar}${knownPool.address}`,
           });
           continue;
@@ -262,6 +268,7 @@ console.log("=== unknownFungibles ===", unknownFungibles.map(r => r.resourceAddr
             tokenB: resolveTokenSymbol(knownPool.token1),
             lpTokenAddress: r.resourceAddress,
             amount: r.amount,
+            exactAmount: r.exactAmount,
             url: `${DEX_URL.ociswap}${knownPool.address}`,
           });
         }
@@ -279,7 +286,7 @@ console.log("=== unknownFungibles ===", unknownFungibles.map(r => r.resourceAddr
 
   // LSU Pool Credit Receipt
   const lsuReceipt = balance.nfts.find(n => n.resourceAddress === CREDIT_RECEIPT_RESOURCE);
-  if (lsuReceipt && lsuReceipt.ids.length > 0) {
+  if (!lsulp && lsuReceipt && lsuReceipt.ids.length > 0) {
     positions.push({
       type: "nft",
       protocol: "caviar_lsupool",

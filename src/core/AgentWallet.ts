@@ -156,17 +156,18 @@ export class AgentWallet {
     const nonFungibles = item?.non_fungible_resources?.items || [];
 
     const balances: Partial<Record<string, number>> = {};
-    const resources: Array<{ symbol: string; resourceAddress: string; amount: number }> = [];
+    const resources: BalanceResult["resources"] = [];
 
     for (const resource of fungibles) {
       const metadata = resource.explicit_metadata?.items || [];
       const symbol = metadata.find((m: any) => m.key === "symbol")?.value?.typed?.value;
-      const amount = parseFloat(resource.vaults?.items?.[0]?.amount || "0");
+      const exactAmount: string = resource.vaults?.items?.[0]?.amount || "0";
+      const amount = parseFloat(exactAmount);
       if (amount <= 0) continue;
       const resourceAddress: string = resource.resource_address;
       const label = symbol ?? resourceAddress;
       balances[label] = amount;
-      resources.push({ symbol: label, resourceAddress, amount });
+      resources.push({ symbol: label, resourceAddress, amount, exactAmount });
     }
 
     const nfts: Array<{ name: string; resourceAddress: string; ids: string[] }> = [];

@@ -2,6 +2,37 @@
 
 All notable changes to AgentWallet for Radix will be documented here.
 
+## [3.0.1] — 2026-12-27
+
+Liquidity fixes. No contract or web changes; vaults and `.env.agent` stay the same.
+
+### Fixed
+- **Ociswap Precision, add**: failed for every pool of the built-in list with `tick_lower (0) debe ser
+  menor que tick_upper (0)`, because the current price was a fixed 0 instead of being read from the pool.
+- **Ociswap Precision, ratio**: `wallet_get_pool_ratio` returned empty token addresses.
+- **DefiPlaza, add with co-token**: the two amounts were swapped, so the token in shortage left the vault
+  with the amount meant for the other token. The co-token amount now follows the ratio of the pool that
+  receives it.
+- **Caviar / Ociswap two-token pools, ratio**: reserves are read from the inner native pool.
+- **Caviar QuantaSwap, add**: bins take the 0.2 % dev fee of the v3 vault into account and are rounded
+  down, so they never add up to more than what the pool receives.
+- **Caviar LSU Pool**: the LSULP tokens and the credit receipt are listed as one position;
+  `wallet_remove_liquidity` reported them as two and could not continue.
+- Small amounts were written in exponent notation (`5e-7`), which is not a valid manifest Decimal.
+- Removing a position uses the exact LP balance of the ledger instead of a rounded number.
+- The 1 XRD package royalty is no longer subtracted from the tokens: it is part of the transaction fee.
+
+### Changed
+- Default range of Ociswap Precision: from price / 1.2 to price × 1.2.
+- Two-token pools: tokens are put in the order of the pool, and tokens that are not in it are refused.
+- Gateway errors and unreadable pools stop the operation instead of continuing with default values.
+
+### Added
+- `BalanceResult.resources[].exactAmount`: full-precision balance as text.
+- `examples/v3-liquidity-check.ts`: checks the liquidity tools against mainnet with previews.
+
+---
+
 ## [3.0.0] — 2026-12-27
 
 Requires a **PolicyVault v3** (package `package_rdx1pkt2x4g5897tvnr2z8ruzypqvvw6hue86as0c88tarfq7wscrxfmjp`).

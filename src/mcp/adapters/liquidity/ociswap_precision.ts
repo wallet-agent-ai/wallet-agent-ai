@@ -20,15 +20,15 @@
 //     - x_liquidity vault → token X address via fungible_resources
 //     - y_liquidity vault → token Y address
 //     - tick_spacing (U32) → múltiplo requerido para ticks
-//     - active_tick (Option<I32>) → tick actual del precio
-//     - price_sqrt (PreciseDecimal) → precio actual
+//     - price_sqrt (PreciseDecimal) → precio actual (de aquí sale el tick actual)
+//     - active_tick (Option<I32>) → tick INICIALIZADO más cercano por debajo del precio; no es el
+//       tick del precio actual, así que no sirve para centrar un rango
 //     - lp_manager (ResourceAddress) → NFT resource de posiciones LP
 //     - input_fee_rate (Decimal)
 //
-// ─── Nota sobre royalty fee ───────────────────────────────────────────────────
-// transfer_liquidity cobra 1 XRD de royalty por llamada.
-// Si el token es XRD, se resta 1 XRD del amount efectivo para que el pool
-// reciba exactamente lo que llega al worktop tras el royalty.
+// ─── Fees ─────────────────────────────────────────────────────────────────────
+// PolicyVault v3 keeps a 0.2 % dev fee of each transfer_liquidity. The 1 XRD package royalty is part
+// of the transaction fee: it is not taken from the tokens that reach the pool.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import type {
@@ -39,13 +39,17 @@ import type {
   RemoveLiquidityParams,
   LiquidityResult,
 } from "../../types";
-import { KNOWN_POOLS_REGISTRY, getPool } from "../../known-pools.js";
+import { KNOWN_POOLS_REGISTRY } from "../../known-pools.js";
+import { fetchEntities, fetchVaultResources, orderTokens, requireBothAmounts } from "./gateway";
 import { agentPreamble, vaultProof } from "../../../core/manifests";
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
 
-const XRD_ADDRESS = "resource_rdx1tknxxxxxxxxxradxrdxxxxxxxxx009923554798xxxxxxxxxradxrd";
-const TRANSFER_LIQUIDITY_ROYALTY_XRD = 1; // fee fijo en XRD por llamada a transfer_liquidity
+/** Each tick is a price step of 0.01 % (price = 1.0001^tick). */
+const TICK_BASE = 1.0001;
+const MAX_TICK = 887272;
+/** Default range: from price / 1.2 to price × 1.2. */
+const DEFAULT_RANGE_FACTOR = 1.2;
 
 // ─── Tipos internos ───────────────────────────────────────────────────────────
 
@@ -55,13 +59,13 @@ export interface PrecisionPoolInfo {
   tokenYAddress: string;
   lpManagerAddress: string; // NFT resource de posiciones LP
   tickSpacing: number;
-  activeTick: number;
+  activeTick: number; // tick of the current price, computed from price_sqrt
   priceSqrt: string;
   fee: string;
 }
 
 export interface PrecisionAddLiquidityParams extends AddLiquidityParams {
-  tickLower?: number; // Si no se provee, el adapter calcula ±20% del active_tick
+  tickLower?: number; // Si no se provee: de precio / 1.2 a precio × 1.2
   tickUpper?: number;
   lpNftId?: string;   // Para remove: ID del NFT de posición e.g. "#2#"
 }
@@ -72,71 +76,49 @@ export async function fetchPrecisionPoolInfo(
   componentAddress: string,
   gatewayUrl: string
 ): Promise<PrecisionPoolInfo> {
-  const res = await fetch(`${gatewayUrl}/state/entity/details`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ addresses: [componentAddress] }),
-  });
-  const data = await res.json() as any;
-  const fields: any[] = data?.items?.[0]?.details?.state?.fields ?? [];
+  const [item] = await fetchEntities(gatewayUrl, [componentAddress]);
+  const fields: any[] = item?.details?.state?.fields ?? [];
+  const value = (name: string) => fields.find((f: any) => f.field_name === name)?.value;
 
-  const getField = (name: string) => fields.find((f: any) => f.field_name === name);
+  const tickSpacing = parseInt(value("tick_spacing") ?? "", 10);
+  const priceSqrt = value("price_sqrt") ?? "0";
+  if (!(tickSpacing > 0) || !(parseFloat(priceSqrt) > 0)) {
+    throw new Error(`Could not read tick_spacing / price_sqrt of the Ociswap pool ${componentAddress}`);
+  }
 
-  const tickSpacing  = parseInt(getField("tick_spacing")?.value ?? "60");
-  const activeTick   = parseInt(getField("active_tick")?.fields?.[0]?.value ?? "0");
-  const priceSqrt    = getField("price_sqrt")?.value ?? "0";
-  const fee          = getField("input_fee_rate")?.value ?? "0";
-  const lpManager    = getField("lp_manager")?.value ?? "";
-
-  // Obtener token addresses de los vaults internos
-  const xVault = getField("x_liquidity")?.value ?? "";
-  const yVault = getField("y_liquidity")?.value ?? "";
-
-  // Consultar los vaults para obtener los resource addresses
-  const vaultRes = await fetch(`${gatewayUrl}/state/entity/details`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      addresses: [xVault, yVault],
-      opt_ins: { explicit_metadata: ["resource_address"] },
-    }),
-  });
-  const vaultData = await vaultRes.json() as any;
-  const vaultItems = vaultData?.items ?? [];
-
-  const getVaultResource = (vaultAddress: string): string => {
-    const item = vaultItems.find((i: any) => i.address === vaultAddress);
-    return item?.fungible_resources?.items?.[0]?.resource_address ?? "";
-  };
+  const [tokenXAddress, tokenYAddress] = await fetchVaultResources(gatewayUrl, [
+    value("x_liquidity") ?? "",
+    value("y_liquidity") ?? "",
+  ]);
+  if (!tokenXAddress || !tokenYAddress) {
+    throw new Error(`Could not read the tokens of the Ociswap pool ${componentAddress}`);
+  }
 
   return {
     componentAddress,
-    tokenXAddress:    getVaultResource(xVault),
-    tokenYAddress:    getVaultResource(yVault),
-    lpManagerAddress: lpManager,
+    tokenXAddress,
+    tokenYAddress,
+    lpManagerAddress: value("lp_manager") ?? "",
     tickSpacing,
-    activeTick,
+    activeTick: Math.floor((2 * Math.log(parseFloat(priceSqrt))) / Math.log(TICK_BASE)),
     priceSqrt,
-    fee,
+    fee: value("input_fee_rate") ?? "0",
   };
 }
 
-// ─── Helper: calcular rango de ticks por defecto (±20%) ──────────────────────
-// Los ticks deben ser múltiplos de tickSpacing.
-// Para crypto, ±20% alrededor del active_tick es un rango razonable.
+// ─── Helper: default tick range ───────────────────────────────────────────────
+// From price / 1.2 to price × 1.2. The range is symmetric in ticks, so both sides take the same
+// value and the amounts given by wallet_get_pool_ratio leave almost no remainder.
 
 export function getDefaultTickRange(
-  activeTick: number,
+  currentTick: number,
   tickSpacing: number
 ): { tickLower: number; tickUpper: number } {
-  const range = Math.abs(Math.round(activeTick * 0.20));
+  const halfRange = Math.log(DEFAULT_RANGE_FACTOR) / Math.log(TICK_BASE);
+  const limit = Math.floor(MAX_TICK / tickSpacing) * tickSpacing;
 
-  // Redondear a múltiplo de tickSpacing
-  const rawLower = activeTick - range;
-  const rawUpper = activeTick + range;
-
-  const tickLower = Math.floor(rawLower / tickSpacing) * tickSpacing;
-  const tickUpper = Math.ceil(rawUpper / tickSpacing) * tickSpacing;
+  const tickLower = Math.max(-limit, Math.floor((currentTick - halfRange) / tickSpacing) * tickSpacing);
+  const tickUpper = Math.min(limit, Math.ceil((currentTick + halfRange) / tickSpacing) * tickSpacing);
 
   return { tickLower, tickUpper };
 }
@@ -165,30 +147,15 @@ export class OciswapPrecisionAdapter implements LiquidityProvider {
   }
 
   async getPoolInfo(poolAddress: string): Promise<PrecisionPoolInfo> {
-    const cached = getPool(poolAddress);
-    if (cached && cached.protocol === "ociswap_precision") {
-      return {
-        componentAddress: cached.address,
-        tokenXAddress:    cached.token0,
-        tokenYAddress:    cached.token1,
-        lpManagerAddress: cached.ticksKvs ?? "",
-        tickSpacing:      60,
-        activeTick:       0,
-        priceSqrt:        "0",
-        fee:              (cached.feeRateBps / 10000).toString(),
-      };
-    }
+    // Always from the ledger: the registry has neither the current price nor the tick spacing.
     return fetchPrecisionPoolInfo(poolAddress, this.gatewayUrl);
   }
 
   // ─── addLiquidity ───────────────────────────────────────────────────────────
-  // Si el usuario no provee ticks, el adapter calcula ±20% del active_tick.
+  // Si el usuario no provee ticks, el rango va de precio / 1.2 a precio × 1.2.
   // El pool devuelve el remainder del token sobrante al worktop → vault.
   // La posición LP es un NFT que se deposita en el vault via deposit_any.
-  //
-  // IMPORTANTE: transfer_liquidity cobra 1 XRD de royalty por llamada.
-  // Si el token es XRD, se resta el royalty del amount efectivo para que
-  // el pool reciba exactamente lo que llega al worktop.
+  // The contract rejects the buckets if they are not in its own X / Y order.
 
   async addLiquidity(params: AddLiquidityParams & {
     tickLower?: number;
@@ -196,9 +163,9 @@ export class OciswapPrecisionAdapter implements LiquidityProvider {
   }): Promise<LiquidityResult> {
     const {
       poolAddress,
-      tokenAAddress,  // token X
+      tokenAAddress,
       amountA,
-      tokenBAddress,  // token Y
+      tokenBAddress,
       amountB,
       vaultAddress,
       notarizerAddress,
@@ -207,8 +174,13 @@ export class OciswapPrecisionAdapter implements LiquidityProvider {
     const BADGE_PLACEHOLDER_RESOURCE = "AGENT_BADGE_RESOURCE_ADDRESS";
     const BADGE_PLACEHOLDER_ID       = "AGENT_BADGE_LOCAL_ID";
 
-    // Obtener info del pool para calcular ticks si no se proveen
+    requireBothAmounts(amountA, amountB);
     const poolInfo = await this.getPoolInfo(poolAddress);
+    const { tokenX, amountX, tokenY, amountY } = orderTokens(
+      { tokenX: poolInfo.tokenXAddress, tokenY: poolInfo.tokenYAddress },
+      { token: tokenAAddress, amount: amountA },
+      { token: tokenBAddress, amount: amountB },
+    );
 
     let tickLower = (params as any).tickLower;
     let tickUpper = (params as any).tickUpper;
@@ -233,35 +205,6 @@ export class OciswapPrecisionAdapter implements LiquidityProvider {
       throw new Error(`tick_lower (${tickLower}) debe ser menor que tick_upper (${tickUpper})`);
     }
 
-    // ── Calcular amounts efectivos descontando royalty si el token es XRD ──
-    const rawAmountA = parseFloat(amountA);
-    const rawAmountB = parseFloat(amountB ?? "0");
-
-    const effectiveAmountA = tokenAAddress === XRD_ADDRESS
-      ? rawAmountA - TRANSFER_LIQUIDITY_ROYALTY_XRD
-      : rawAmountA;
-
-    const effectiveAmountB = tokenBAddress === XRD_ADDRESS
-      ? rawAmountB - TRANSFER_LIQUIDITY_ROYALTY_XRD
-      : rawAmountB;
-
-    if (effectiveAmountA <= 0) {
-      throw new Error(
-        `El amount de tokenA (${amountA} XRD) no cubre el royalty fee de ${TRANSFER_LIQUIDITY_ROYALTY_XRD} XRD. ` +
-        `Necesitas al menos ${TRANSFER_LIQUIDITY_ROYALTY_XRD + 0.000001} XRD.`
-      );
-    }
-    if (effectiveAmountB <= 0) {
-      throw new Error(
-        `El amount de tokenB (${amountB} XRD) no cubre el royalty fee de ${TRANSFER_LIQUIDITY_ROYALTY_XRD} XRD. ` +
-        `Necesitas al menos ${TRANSFER_LIQUIDITY_ROYALTY_XRD + 0.000001} XRD.`
-      );
-    }
-
-    // El manifest usa amountA/amountB originales en transfer_liquidity
-    // (el vault cobra el royalty y al worktop llegan los effectiveAmounts)
-    // Ociswap acepta cualquier cantidad y devuelve el remainder → no necesitamos
-    // pasar effectiveAmounts al manifest, TAKE_ALL_FROM_WORKTOP recoge lo que llega.
     const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
 CLONE_PROOF
     Proof("agent_proof")
@@ -271,8 +214,8 @@ CALL_METHOD
     Address("${vaultAddress}")
     "transfer_liquidity"
     Address("${poolAddress}")
-    Decimal("${amountA}")
-    Address("${tokenAAddress}")
+    Decimal("${amountX}")
+    Address("${tokenX}")
     "ociswap add liquidity X"
     Proof("proof_x")
 ;
@@ -280,17 +223,17 @@ CALL_METHOD
     Address("${vaultAddress}")
     "transfer_liquidity"
     Address("${poolAddress}")
-    Decimal("${amountB ?? "0"}")
-    Address("${tokenBAddress}")
+    Decimal("${amountY}")
+    Address("${tokenY}")
     "ociswap add liquidity Y"
     Proof("agent_proof")
 ;
 TAKE_ALL_FROM_WORKTOP
-    Address("${tokenAAddress}")
+    Address("${tokenX}")
     Bucket("bucket_x")
 ;
 TAKE_ALL_FROM_WORKTOP
-    Address("${tokenBAddress}")
+    Address("${tokenY}")
     Bucket("bucket_y")
 ;
 CALL_METHOD
@@ -308,18 +251,14 @@ CALL_METHOD
 ;`;
 
     const rangeDesc = usingDefaultRange
-      ? `rango automático ±20% [${tickLower}, ${tickUpper}]`
+      ? `rango automático precio ÷1.2 a ×1.2 [${tickLower}, ${tickUpper}]`
       : `rango [${tickLower}, ${tickUpper}]`;
-
-    const royaltyNote = (tokenAAddress === XRD_ADDRESS || tokenBAddress === XRD_ADDRESS)
-      ? ` | Royalty fee ${TRANSFER_LIQUIDITY_ROYALTY_XRD} XRD descontado del amount efectivo`
-      : "";
 
     return {
       manifest,
       description:
-        `Ociswap PrecisionPool add_liquidity: ${amountA} tokenX + ${amountB ?? "auto"} tokenY | ` +
-        `${rangeDesc}${royaltyNote} | La posición LP NFT se guardará en el vault.`,
+        `Ociswap PrecisionPool add_liquidity: ${amountX} tokenX + ${amountY} tokenY | ` +
+        `${rangeDesc} | La posición LP NFT se guardará en el vault.`,
     };
   }
 

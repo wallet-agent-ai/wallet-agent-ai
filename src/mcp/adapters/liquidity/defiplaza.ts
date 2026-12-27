@@ -4,15 +4,11 @@
 // DefiPlaza usa un modelo de un token a la vez por lado (base/quote).
 // Cada par tiene su propio PlazaPair component con estado de shortage.
 //
-// Casos de add_liquidity:
-//   1. Equilibrium + depositas cualquier lado    → add_liquidity(bucket, None)
-//   2. BaseShortage + depositas base             → add_liquidity(bucket, None)
-//   3. QuoteShortage + depositas quote           → add_liquidity(bucket, None)
-//   4. BaseShortage + depositas quote            → add_liquidity(bucket_quote, Some(bucket_base))
-//   5. QuoteShortage + depositas base            → add_liquidity(bucket_base_en_shortage=quote... espera
-//      En realidad: shortage indica qué lado falta. Si depositas el lado contrario
-//      al que está en shortage necesitas co-token. El input va en orden:
-//      primero el token en shortage, luego el co-token como Some().
+// add_liquidity(input_bucket, co_liquidity_bucket: Option):
+//   - input_bucket is always the token being deposited; its own pool issues the LP tokens.
+//   - If that token is NOT in shortage → add_liquidity(bucket, None).
+//   - If that token IS in shortage     → add_liquidity(bucket, Some(co_bucket)): its pool also holds
+//     the other token, so both must be added in the ratio of that pool. The excess is returned.
 //
 // Remove_liquidity:
 //   remove_liquidity(lp_bucket, is_quote: bool)
@@ -26,7 +22,7 @@ import type {
   RemoveLiquidityParams,
   LiquidityResult,
 } from "../../types";
-import { agentPreamble, vaultProof } from "../../../core/manifests";
+import { agentPreamble } from "../../../core/manifests";
 
 // ─── Tipos internos ───────────────────────────────────────────────────────────
 
@@ -86,6 +82,10 @@ const response = await fetch(`${this.gatewayUrl}/state/entity/details`, {
     const shortageField = getField("state")?.fields?.find((f: any) => f.field_name === "shortage");
     const shortage      = (shortageField?.variant_name ?? "Equilibrium") as Shortage;
 
+    if (!baseAddress || !quoteAddress || !basePool || !quotePool) {
+      throw new Error(`${pairAddress} is not a readable DefiPlaza pair`);
+    }
+
     // Obtener LP addresses desde los pools nativos
     const [baseLpAddress, quoteLpAddress] = await this.getLpAddresses(basePool, quotePool);
 
@@ -138,36 +138,19 @@ private async getLpAddresses(basePool: string, quotePool: string): Promise<[stri
     const state = await this.getPairState(pairAddress);
     const { baseAddress, quoteAddress, shortage } = state;
 
-    // Determinar si el token A es base o quote
-    const tokenAIsBase  = tokenAAddress === baseAddress;
-    const tokenAIsQuote = tokenAAddress === quoteAddress;
-    const tokenBIsBase  = tokenBAddress === baseAddress;
-    const tokenBIsQuote = tokenBAddress === quoteAddress;
-
-    if (!tokenAIsBase && !tokenAIsQuote) {
+    if (tokenAAddress !== baseAddress && tokenAAddress !== quoteAddress) {
       throw new Error(`Token ${tokenAAddress} no pertenece a este par DefiPlaza`);
     }
+    const depositingBase = tokenAAddress === baseAddress;
+    const otherToken = depositingBase ? quoteAddress : baseAddress;
 
-    // Determinar el caso de add_liquidity
-    const depositingBase  = tokenAIsBase;
-    const depositingQuote = tokenAIsQuote;
-console.log("needsCoToken will be:", (shortage === "BaseShortage" && depositingBase) || (shortage === "QuoteShortage" && depositingQuote));
+    // Only the token in shortage needs the other one as co-liquidity.
+    const needsCoToken = shortage === (depositingBase ? "BaseShortage" : "QuoteShortage");
 
-
-    // ¿Necesita co-token?
-    // Si depositas el lado en shortage → necesitas co-token del lado opuesto
-    // Si depositas el lado opuesto al shortage → depositas solo
-    const needsCoToken =
-      (shortage === "BaseShortage"  && depositingBase) ||
-      (shortage === "QuoteShortage" && depositingQuote);
-
-    // Si necesita co-token pero no se proporcionó amount B
-    if (needsCoToken && (!tokenBAddress || !amountB || parseFloat(amountB) <= 0)) {
-      const shortSide   = shortage === "BaseShortage" ? "base" : "quote";
-      const neededToken = shortage === "BaseShortage" ? baseAddress : quoteAddress;
+    if (needsCoToken && (tokenBAddress !== otherToken || !(parseFloat(amountB ?? "0") > 0))) {
       throw new Error(
-        `Estás depositando en el lado opuesto al ${shortage} — necesitas proporcionar también el token en shortage (${shortSide}) como co-token. ` +
-        `Añade tokenB: ${neededToken} con su amount.`
+        `${depositingBase ? "Base" : "Quote"} token is in shortage: it needs ${otherToken} as co-token (tokenB) ` +
+        `with its amount. Call wallet_get_pool_ratio to get it.`
       );
     }
 
@@ -188,32 +171,17 @@ console.log("needsCoToken will be:", (shortage === "BaseShortage" && depositingB
 
     } else {
 
-      // ─── Caso shortage: dos tokens ──────────────────────────────────────
-      // El token en shortage va en bucket principal, el co-token como Some()
-      // BaseShortage + depositas quote: base (shortage) primero, quote como co-token
-      // QuoteShortage + depositas base: quote (shortage) primero, base como co-token
-
-      const [shortageToken, shortageAmount, coToken, coAmount] =
-        shortage === "BaseShortage"
-          ? [baseAddress,  amountB!, quoteAddress, amountA]  // base en shortage, quote como co
-          : [quoteAddress, amountB!, baseAddress,  amountA]; // quote en shortage, base como co
-
-      // Verificar que el co-token es el correcto
-      const coTokenProvided = shortage === "QuoteShortage" ? tokenBIsBase : tokenBIsQuote;
-      if (!coTokenProvided) {
-        throw new Error(`Co-token incorrecto para ${shortage}`);
-      }
-
+      // ─── Token in shortage: the deposited token first, the other one as co-token ───
       manifest = this.buildAddWithCoManifest({
         pairAddress,
-        shortageTokenAddress: shortageToken,
-        shortageAmount,
-        coTokenAddress: coToken,
-        coAmount,
+        shortageTokenAddress: tokenAAddress,
+        shortageAmount: amountA,
+        coTokenAddress: otherToken,
+        coAmount: amountB,
         vaultAddress,
         notarizerAddress,
       });
-      description = `Add liquidity DefiPlaza (${shortage}): ${shortageAmount} shortage + ${coAmount} co-token → LP tokens`;
+      description = `Add liquidity DefiPlaza (${shortage}): ${amountA} ${depositingBase ? "base" : "quote"} + ${amountB} co-token → LP tokens`;
     }
 
     return { manifest, description };

@@ -142,7 +142,8 @@ export interface SwapResult {
 // Resultado de consultar el balance del vault — multi-asset
 export interface BalanceResult {
   balances: Partial<Record<string, number>>;
-  resources: Array<{ symbol: string; resourceAddress: string; amount: number }>;
+  /** `exactAmount` is the full-precision text from the ledger; `amount` is rounded by JavaScript. */
+  resources: Array<{ symbol: string; resourceAddress: string; amount: number; exactAmount: string }>;
   nfts: Array<{ resourceAddress: string; ids: string[] }>;
   componentAddress: string;
   timestamp: Date;

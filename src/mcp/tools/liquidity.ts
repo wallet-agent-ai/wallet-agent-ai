@@ -2,10 +2,13 @@ import type { AgentTool } from "../../tools/LangChainTools";
 import { getAdapter, getSupportedProtocols } from "../adapters/liquidity/registry";
 import { DefiPlazaAdapter } from "../adapters/liquidity/defiplaza";
 import { fetchPoolInfo } from "../adapters/liquidity/twopool";
+import { fetchPrecisionPoolInfo } from "../adapters/liquidity/ociswap_precision";
+import { fetchQuantaSwapInfo } from "../adapters/liquidity/caviar_quantaswap";
+import { fetchEntities, fetchReserves } from "../adapters/liquidity/gateway";
 import { getLsuPoolAdapter, LSU_POOL_ADDRESS, LSULP_RESOURCE, CREDIT_RECEIPT_RESOURCE } from "../adapters/liquidity/caviar_lsupool";
 import type { LiquidityProtocol } from "../types";
-import { safeDecimal,safeDecimalCeil } from "../../tools/utils.js";
-import { KNOWN_POOLS_REGISTRY, resolveTokenAddress, resolveTokenSymbol } from "../known-pools.js";
+import { safeDecimal } from "../../tools/utils.js";
+import { KNOWN_POOLS_REGISTRY, KNOWN_TOKENS, getPool, resolveTokenAddress, resolveTokenSymbol } from "../known-pools.js";
 import { WEFT_SUPPORTED_ADDRESSES } from "../adapters/lending/weft.js";
 import { resolvePositions } from "../utils.js";
 
@@ -108,10 +111,10 @@ Both tokens are required for add_liquidity in equal value ratio.`,
 // Calcula cuánto del segundo token necesitas dado el amount del primero.
 // Cubre: caviar, ociswap, ociswap_precision, caviar_quantaswap, defiPlaza.
 //
-// TwoPool        → ratio = reservaB / reservaA (reservas reales del Gateway)
-// PrecisionPool  → precio = price_sqrt²
-// QuantaSwap     → precio = 1.0005^(activeBin - 27000)
-// DefiPlaza      → precio de las reservas del basePool/quotePool nativo
+// TwoPool        → reserves of the inner native pool
+// PrecisionPool  → price = price_sqrt²
+// QuantaSwap     → price = 1.0005^(activeBin - 27000)
+// DefiPlaza      → only the token in shortage needs a co-token, in the ratio of ITS OWN pool
 
 export function createGetPoolRatioTool(wallet: any): AgentTool {
   return {
@@ -154,258 +157,100 @@ After this tool responds, call wallet_add_liquidity directly with the parameters
       try {
         const gatewayUrl = wallet.networkConfig.gatewayUrl;
         const knownAmount = parseFloat(p.knownAmount);
+        if (!(knownAmount > 0)) throw new Error(`Invalid amount "${p.knownAmount}"`);
+        const known = resolveTokenAddress(p.knownTokenAddress);
 
-        // ── Helper: leer reservas de un pool nativo Radix ──────────────────
-const readPoolReserves = async (poolAddr: string): Promise<{ addr: string; reserve: number }[]> => {
-  const res = await fetch(`${gatewayUrl}/state/entity/details`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ addresses: [poolAddr], aggregation_level: "Vault" }),
-  });
-  const data = await res.json() as any;
-  const fungibles = data?.items?.[0]?.fungible_resources?.items ?? [];
-  return fungibles.map((f: any) => ({
-    addr: f.resource_address,
-    reserve: parseFloat(f.vaults?.items?.[0]?.amount ?? "0"),
-  }));
-};
-
-        // ── Helper: leer vaults internos de un component ───────────────────
-        const readComponentVaults = async (componentAddr: string): Promise<{ addr: string; reserve: number }[]> => {
-          const res = await fetch(`${gatewayUrl}/state/entity/details`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ addresses: [componentAddr], aggregation_level: "Vault" }),
+        // Builds the answer once the pool tokens (in pool order) and its price (Y per X) are known.
+        const answer = (tokenX: string, tokenY: string, price: number, note: string): string => {
+          if (known !== tokenX && known !== tokenY) {
+            throw new Error(`${p.knownTokenAddress} is not in this pool. Pool tokens: ${tokenX} / ${tokenY}`);
+          }
+          if (!(price > 0) || !Number.isFinite(price)) throw new Error("Could not read the pool price, or it has no liquidity.");
+          const symX = resolveTokenSymbol(tokenX);
+          const symY = resolveTokenSymbol(tokenY);
+          const knownIsX = known === tokenX;
+          const other = knownIsX ? tokenY : tokenX;
+          const calculatedAmount = safeDecimal(knownIsX ? knownAmount * price : knownAmount / price, other);
+          if (!(parseFloat(calculatedAmount) > 0)) {
+            throw new Error(`${p.knownAmount} ${knownIsX ? symX : symY} is too small: it equals less than one unit of ${knownIsX ? symY : symX}.`);
+          }
+          const [amtX, amtY] = knownIsX ? [p.knownAmount, calculatedAmount] : [calculatedAmount, p.knownAmount];
+          return JSON.stringify({
+            success: true,
+            tokenAAddress: tokenX, tokenBAddress: tokenY,
+            tokenASymbol: symX, tokenBSymbol: symY,
+            amountA: amtX, amountB: amtY,
+            calculatedAmount,
+            message: `${symX}/${symY} price: ${price.toPrecision(8)} ${symY} per ${symX}. ${note}` +
+              `For ${p.knownAmount} ${knownIsX ? symX : symY} you need ~${calculatedAmount} ${knownIsX ? symY : symX}. ` +
+              `CALL wallet_add_liquidity: protocol:${p.protocol} poolAddress:${p.poolAddress} tokenAAddress:${tokenX} amountA:${amtX} tokenBAddress:${tokenY} amountB:${amtY}`,
           });
-          const data = await res.json() as any;
-          const fungibles = data?.items?.[0]?.fungible_resources?.items ?? [];
-          return fungibles
-            .filter((f: any) => parseFloat(f.vaults?.items?.[0]?.amount ?? "0") > 0)
-            .map((f: any) => ({
-              addr: f.resource_address,
-              reserve: parseFloat(f.vaults?.items?.[0]?.amount ?? "0"),
-            }));
         };
 
         // ── TwoPool (Caviar WeightedPool / Ociswap BasicPool) ──────────────
         if (p.protocol === "caviar" || p.protocol === "ociswap") {
-          const reserves = await readPoolReserves(p.poolAddress);
-          if (reserves.length < 2) {
-            return JSON.stringify({ success: false, error: "Could not read pool reserves." });
-          }
-
-          const [rA, rB] = reserves;
-          if (rA.reserve === 0 || rB.reserve === 0) {
-            return JSON.stringify({ success: false, error: "Pool has no liquidity." });
-          }
-
-          const userIsA = p.knownTokenAddress === rA.addr;
-          const ratio = userIsA ? rB.reserve / rA.reserve : rA.reserve / rB.reserve;
-          const calculatedAmount = (knownAmount * ratio).toFixed(8);
-          const symA = resolveTokenSymbol(rA.addr);
-          const symB = resolveTokenSymbol(rB.addr);
-          const [tA, tB, amtA, amtB] = userIsA
-            ? [rA.addr, rB.addr, p.knownAmount, calculatedAmount]
-            : [rA.addr, rB.addr, calculatedAmount, p.knownAmount];
-
-          return JSON.stringify({
-            success: true,
-            tokenAAddress: rA.addr, tokenBAddress: rB.addr,
-            tokenASymbol: symA, tokenBSymbol: symB,
-            calculatedAmount,
-            message: `${symA}/${symB} ratio: ${ratio.toFixed(6)} | For ${p.knownAmount} ${userIsA ? symA : symB} you need ${calculatedAmount} ${userIsA ? symB : symA}. ` +
-              `CALL wallet_add_liquidity: protocol:${p.protocol} poolAddress:${p.poolAddress} tokenAAddress:${tA} amountA:${amtA} tokenBAddress:${tB} amountB:${amtB}`,
-          });
+          // The reserves are in the inner native pool, not in the component.
+          const pool = getPool(p.poolAddress);
+          const info = pool?.resourcePool
+            ? { tokenX: pool.token0, tokenY: pool.token1, inner: pool.resourcePool }
+            : await fetchPoolInfo(p.poolAddress, gatewayUrl).then((i) => ({
+                tokenX: i.tokenAAddress, tokenY: i.tokenBAddress, inner: i.innerPoolAddress,
+              }));
+          const reserves = await fetchReserves(gatewayUrl, info.inner);
+          const price = (reserves.get(info.tokenY) ?? 0) / (reserves.get(info.tokenX) ?? 0);
+          return answer(info.tokenX, info.tokenY, price, "");
         }
 
         // ── Ociswap PrecisionPool ──────────────────────────────────────────
         if (p.protocol === "ociswap_precision") {
-          const res = await fetch(`${gatewayUrl}/state/entity/details`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ addresses: [p.poolAddress] }),
-          });
-          const data = await res.json() as any;
-          const fields: any[] = data?.items?.[0]?.details?.state?.fields ?? [];
-          const getField = (name: string) => fields.find((f: any) => f.field_name === name);
-
-          const priceSqrt = parseFloat(getField("price_sqrt")?.value ?? "0");
-          if (priceSqrt === 0) return JSON.stringify({ success: false, error: "Could not read pool price." });
-          const price = priceSqrt * priceSqrt;
-
-          const xVault = getField("x_liquidity")?.value ?? "";
-          const yVault = getField("y_liquidity")?.value ?? "";
-          const vaultRes = await fetch(`${gatewayUrl}/state/entity/details`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ addresses: [xVault, yVault] }),
-          });
-          const vaultData = await vaultRes.json() as any;
-          const vaultItems = vaultData?.items ?? [];
-          const getVaultToken = (addr: string) =>
-            vaultItems.find((i: any) => i.address === addr)?.fungible_resources?.items?.[0]?.resource_address ?? "";
-
-          const tokenX = getVaultToken(xVault);
-          const tokenY = getVaultToken(yVault);
-          const symX = resolveTokenSymbol(tokenX);
-          const symY = resolveTokenSymbol(tokenY);
-          const userIsX = p.knownTokenAddress === tokenX;
-          // price = Y per X
-          const calculatedAmount = (userIsX ? knownAmount * price : knownAmount / price).toFixed(8);
-          const [tA, tB, amtA, amtB] = userIsX
-            ? [tokenX, tokenY, p.knownAmount, calculatedAmount]
-            : [tokenX, tokenY, calculatedAmount, p.knownAmount];
-
-          return JSON.stringify({
-            success: true,
-            tokenAAddress: tokenX, tokenBAddress: tokenY,
-            tokenASymbol: symX, tokenBSymbol: symY,
-            calculatedAmount,
-            message: `PrecisionPool ${symX}/${symY} price: ${price.toFixed(6)} ${symY} per ${symX} | ` +
-              `For ${p.knownAmount} ${userIsX ? symX : symY} you need ~${calculatedAmount} ${userIsX ? symY : symX}. ` +
-              `Note: PrecisionPool returns remainder automatically. ` +
-              `CALL wallet_add_liquidity: protocol:ociswap_precision poolAddress:${p.poolAddress} tokenAAddress:${tA} amountA:${amtA} tokenBAddress:${tB} amountB:${amtB}`,
-          });
+          const info = await fetchPrecisionPoolInfo(p.poolAddress, gatewayUrl);
+          return answer(info.tokenXAddress, info.tokenYAddress, parseFloat(info.priceSqrt) ** 2, "The pool returns any remainder. ");
         }
 
         // ── Caviar QuantaSwap ──────────────────────────────────────────────
         if (p.protocol === "caviar_quantaswap") {
-          const res = await fetch(`${gatewayUrl}/state/entity/details`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ addresses: [p.poolAddress] }),
-          });
-          const data = await res.json() as any;
-          const fields: any[] = data?.items?.[0]?.details?.state?.fields ?? [];
-          const getField = (name: string) => fields.find((f: any) => f.field_name === name);
-
-          // activeBin → precio = 1.0005^(activeBin - 27000)
-          const tickIndex = getField("tick_index");
-          const currentField = tickIndex?.fields?.find((f: any) => f.field_name === "current");
-          const activeBin = currentField?.variant_name === "Some"
-            ? parseInt(currentField?.fields?.[0]?.fields?.[0]?.value ?? "27000")
-            : 27000;
-          const price = Math.pow(1.0005, activeBin - 27000); // Y per X
-
-          // Resolver tokens desde vaults
-          const xVault = getField("tokens_x")?.value ?? "";
-          const yVault = getField("tokens_y")?.value ?? "";
-          const vaultRes = await fetch(`${gatewayUrl}/state/entity/details`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ addresses: [xVault, yVault] }),
-          });
-          const vaultData = await vaultRes.json() as any;
-          const vaultItems = vaultData?.items ?? [];
-          const getVaultToken = (addr: string) =>
-            vaultItems.find((i: any) => i.address === addr)?.details?.resource_address ?? "";
-
-          const tokenX = getVaultToken(xVault);
-          const tokenY = getVaultToken(yVault);
-          const symX = resolveTokenSymbol(tokenX);
-          const symY = resolveTokenSymbol(tokenY);
-          const userIsX = p.knownTokenAddress === tokenX;
-          // price = Y per X → if user gives X, need X*price Y; if user gives Y, need Y/price X
-          const calculatedAmount = (userIsX ? knownAmount * price : knownAmount / price).toFixed(8);
-          const [tA, tB, amtA, amtB] = userIsX
-            ? [tokenX, tokenY, p.knownAmount, calculatedAmount]
-            : [tokenX, tokenY, calculatedAmount, p.knownAmount];
-
-          return JSON.stringify({
-            success: true,
-            tokenAAddress: tokenX, tokenBAddress: tokenY,
-            tokenASymbol: symX, tokenBSymbol: symY,
-            activeBin, price: price.toFixed(6), calculatedAmount,
-            message: `QuantaSwap ${symX}/${symY} active bin: ${activeBin} price: ${price.toFixed(6)} ${symY} per ${symX} | ` +
-              `For ${p.knownAmount} ${userIsX ? symX : symY} you need ~${calculatedAmount} ${userIsX ? symY : symX}. ` +
-              `CALL wallet_add_liquidity: protocol:caviar_quantaswap poolAddress:${p.poolAddress} tokenAAddress:${tA} amountA:${amtA} tokenBAddress:${tB} amountB:${amtB}`,
-          });
+          const info = await fetchQuantaSwapInfo(p.poolAddress, gatewayUrl);
+          return answer(info.tokenXAddress, info.tokenYAddress, Math.pow(1.0005, info.activeBin - 27000), `Active bin: ${info.activeBin}. `);
         }
 
         // ── DefiPlaza ──────────────────────────────────────────────────────
         if (p.protocol === "defiPlaza") {
-          // Obtener estado del par — shortage + basePool/quotePool addresses
-          const res = await fetch(`${gatewayUrl}/state/entity/details`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ addresses: [p.poolAddress], aggregation_level: "Global" }),
-          });
-          const data = await res.json() as any;
-          const stateFields = data?.items?.[0]?.details?.state?.fields ?? [];
-          const getField = (name: string) => stateFields.find((f: any) => f.field_name === name);
-
-          const baseAddress  = getField("base_address")?.value ?? "";
-          const quoteAddress = getField("quote_address")?.value ?? "";
-          const basePool     = getField("base_pool")?.value ?? "";
-          const quotePool    = getField("quote_pool")?.value ?? "";
-          const shortageField = getField("state")?.fields?.find((f: any) => f.field_name === "shortage");
-          const shortage      = shortageField?.variant_name ?? "Equilibrium";
-
-          const symBase  = resolveTokenSymbol(baseAddress);
-          const symQuote = resolveTokenSymbol(quoteAddress);
-          const userIsBase = p.knownTokenAddress === baseAddress;
-
-          // Leer reservas de ambos pools nativos para calcular precio
-          const [baseReserves, quoteReserves] = await Promise.all([
-            readPoolReserves(basePool),
-            readPoolReserves(quotePool),
-          ]);
-
-          // basePool tiene: base token + XRD → precio base en XRD
-          // quotePool tiene: quote token + XRD → precio quote en XRD
-          // precio base/quote = (XRD per base) / (XRD per quote)
-          const baseXrd  = baseReserves.find(r => r.addr === "resource_rdx1tknxxxxxxxxxradxrdxxxxxxxxx009923554798xxxxxxxxxradxrd")?.reserve ?? 0;
-          const baseAmt  = baseReserves.find(r => r.addr === baseAddress)?.reserve ?? 0;
-          const quoteXrd = quoteReserves.find(r => r.addr === "resource_rdx1tknxxxxxxxxxradxrdxxxxxxxxx009923554798xxxxxxxxxradxrd")?.reserve ?? 0;
-          const quoteAmt = quoteReserves.find(r => r.addr === quoteAddress)?.reserve ?? 0;
-
-          // precio de base en términos de quote
-          const priceBaseInXrd  = baseAmt  > 0 ? baseXrd  / baseAmt  : 0;
-          const priceQuoteInXrd = quoteAmt > 0 ? quoteXrd / quoteAmt : 0;
-          const price = priceQuoteInXrd > 0 ? priceBaseInXrd / priceQuoteInXrd : 0;
-          // price = quote per base
-
-          // Caso sin co-token (depositas opuesto al shortage o equilibrium)
-          const needsCoToken =
-            (shortage === "BaseShortage"  && userIsBase) ||
-            (shortage === "QuoteShortage" && !userIsBase);
+          const state = await new DefiPlazaAdapter(gatewayUrl).getPairState(p.poolAddress);
+          const { baseAddress, quoteAddress, shortage } = state;
+          if (known !== baseAddress && known !== quoteAddress) {
+            throw new Error(`${p.knownTokenAddress} is not in this pair. Pair tokens: ${baseAddress} / ${quoteAddress}`);
+          }
+          const knownIsBase = known === baseAddress;
+          const other = knownIsBase ? quoteAddress : baseAddress;
+          const pair = `${resolveTokenSymbol(baseAddress)}/${resolveTokenSymbol(quoteAddress)}`;
+          const needsCoToken = shortage === (knownIsBase ? "BaseShortage" : "QuoteShortage");
+          const call = (amountB: string) =>
+            `CALL wallet_add_liquidity: protocol:defiPlaza poolAddress:${p.poolAddress} ` +
+            `tokenAAddress:${known} amountA:${p.knownAmount} tokenBAddress:${amountB === "0" ? '""' : other} amountB:${amountB}`;
 
           if (!needsCoToken) {
             return JSON.stringify({
-              success: true,
-              tokenAAddress: baseAddress, tokenBAddress: quoteAddress,
-              tokenASymbol: symBase, tokenBSymbol: symQuote,
-              shortage, needsCoToken: false,
-              message: `DefiPlaza ${symBase}/${symQuote} — ${shortage}. ` +
-                `You can deposit ${p.knownAmount} ${userIsBase ? symBase : symQuote} ALONE — no co-token needed. ` +
-                `CALL wallet_add_liquidity: protocol:defiPlaza poolAddress:${p.poolAddress} ` +
-                `tokenAAddress:${p.knownTokenAddress} amountA:${p.knownAmount} tokenBAddress:"" amountB:0`,
+              success: true, shortage, needsCoToken: false,
+              tokenAAddress: known, amountA: p.knownAmount, tokenBAddress: "", amountB: "0",
+              message: `DefiPlaza ${pair} — ${shortage}. ${p.knownAmount} ${resolveTokenSymbol(known)} can be deposited ALONE, no co-token needed. ${call("0")}`,
             });
           }
 
-          // Caso con co-token — calcular cuánto co-token necesitas
-          const calculatedAmount = price > 0
-            ? (userIsBase ? knownAmount / price : knownAmount * price).toFixed(8)
-            : "unknown";
-
-          const shortageToken  = shortage === "BaseShortage"  ? baseAddress  : quoteAddress;
-          const shortageAmount = userIsBase ? calculatedAmount : p.knownAmount;
-          const coToken        = p.knownTokenAddress;
-          const coAmount       = userIsBase ? p.knownAmount : calculatedAmount;
-          const shortageSym    = resolveTokenSymbol(shortageToken);
-          const coSym          = resolveTokenSymbol(coToken);
+          // The pool of the token in shortage holds both tokens: keep its ratio.
+          const [pairItem] = await fetchEntities(gatewayUrl, [p.poolAddress]);
+          const ownPool = pairItem?.details?.state?.fields
+            ?.find((f: any) => f.field_name === (knownIsBase ? "base_pool" : "quote_pool"))?.value;
+          const reserves = await fetchReserves(gatewayUrl, ownPool);
+          const ratio = (reserves.get(other) ?? 0) / (reserves.get(known) ?? 0);
+          if (!(ratio > 0) || !Number.isFinite(ratio)) throw new Error("Could not read the reserves of the pair.");
+          const coAmount = safeDecimal(knownAmount * ratio, other);
+          if (!(parseFloat(coAmount) > 0)) throw new Error(`${p.knownAmount} is too small for this pair.`);
 
           return JSON.stringify({
-            success: true,
-            tokenAAddress: baseAddress, tokenBAddress: quoteAddress,
-            tokenASymbol: symBase, tokenBSymbol: symQuote,
-            shortage, needsCoToken: true,
-            calculatedAmount,
-            message: `DefiPlaza ${symBase}/${symQuote} — ${shortage}. ` +
-              `Depositing ${userIsBase ? symBase : symQuote} requires co-token. ` +
-              `For ${p.knownAmount} ${userIsBase ? symBase : symQuote} you need ~${calculatedAmount} ${userIsBase ? symQuote : symBase} as co-token. ` +
-              `CALL wallet_add_liquidity: protocol:defiPlaza poolAddress:${p.poolAddress} ` +
-              `tokenAAddress:${shortageToken} amountA:${shortageAmount} tokenBAddress:${coToken} amountB:${coAmount}`,
+            success: true, shortage, needsCoToken: true,
+            tokenAAddress: known, amountA: p.knownAmount, tokenBAddress: other, amountB: coAmount,
+            calculatedAmount: coAmount,
+            message: `DefiPlaza ${pair} — ${shortage}. ${resolveTokenSymbol(known)} is in shortage: ${p.knownAmount} needs ~${coAmount} ${resolveTokenSymbol(other)} as co-token. The excess is returned. ${call(coAmount)}`,
           });
         }
 
@@ -444,7 +289,7 @@ STEP 1 — Find the pool:
 STEP 2 — Calculate amounts:
 - If user gave BOTH token amounts → skip to STEP 3.
 - If user gave ONE token amount → call wallet_get_pool_ratio with: poolAddress, protocol, knownTokenAddress (the token the user specified), knownAmount (EXACTLY what the user said — do NOT use wallet_balance amounts, do NOT use the full balance).
-- For defiPlaza → call wallet_get_pair_state instead of wallet_get_pool_ratio.
+- For defiPlaza → also call wallet_get_pool_ratio: it says if the token goes alone or needs a co-token, and how much. tokenA is always the token being deposited.
 
 STEP 3 — Execute:
 - Call wallet_add_liquidity with the exact amounts from STEP 2.
@@ -453,7 +298,7 @@ STEP 3 — Execute:
 - NEVER guess or calculate amounts yourself — wallet_get_pool_ratio does that.
 
 TOKEN RULES:
-- 'defiPlaza': tokenA only unless co-token case (wallet_get_pair_state will tell you).
+- 'defiPlaza': tokenA only unless co-token case (wallet_get_pool_ratio will tell you).
 - 'caviar', 'ociswap', 'ociswap_precision', 'caviar_quantaswap': BOTH tokenA and tokenB required — never call with amountB:0.
 
 IMPORTANT: Never retry a failed liquidity operation.`,
@@ -501,7 +346,7 @@ IMPORTANT: Never retry a failed liquidity operation.`,
       try {
         const gatewayUrl = wallet.networkConfig.gatewayUrl;
         const safeAmountA = safeDecimal(p.amountA, p.tokenAAddress);
-        const safeAmountB = safeDecimal(p.amountB ?? "0", p.tokenBAddress ?? "");
+        const safeAmountB = safeDecimal(p.amountB?.trim() || "0", p.tokenBAddress ?? "");
 
         const adapter = getAdapter(p.protocol as LiquidityProtocol, gatewayUrl);
 
@@ -673,13 +518,12 @@ IMPORTANT: Never retry a failed operation.`,
         // ── Caviar LSU Pool — parámetros especiales ──
         if (pos.protocol === "caviar_lsupool") {
           const LSULP = "resource_rdx1thksg5ng70g9mmy9ne7wz0sc7auzrrwy7fmgcxzel2gvp8pj0xxfmf";
-          const XRD   = "resource_rdx1tknxxxxxxxxxradxrdxxxxxxxxx009923554798xxxxxxxxxradxrd";
           const lsulpResource = balance.resources.find((r: any) => r.resourceAddress === LSULP);
           const lsulpAmount = lsulpResource
-            ? safeDecimal(lsulpResource.amount.toString(), LSULP)
+            ? lsulpResource.exactAmount ?? safeDecimal(lsulpResource.amount, LSULP)
             : "0";
           const lsuResource = balance.resources.find(
-            (r: any) => r.resourceAddress !== LSULP && r.resourceAddress !== XRD
+            (r: any) => r.resourceAddress !== LSULP && !KNOWN_TOKENS.some((t) => t.address === r.resourceAddress)
           );
           const result = await adapter.removeLiquidity({
             poolAddress:          pos.poolAddress,
@@ -700,7 +544,7 @@ IMPORTANT: Never retry a failed operation.`,
         // ── Todos los demás protocolos ──
         const lpAmount = pos.lpNftId
           ? pos.lpNftId
-          : safeDecimal(pos.amount.toString(), pos.lpTokenAddress);
+          : pos.exactAmount ?? safeDecimal(pos.amount, pos.lpTokenAddress);
 
         const result = await adapter.removeLiquidity({
           poolAddress:    pos.poolAddress,
