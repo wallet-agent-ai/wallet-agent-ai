@@ -1,0 +1,8 @@
+# New DevFeeCollector from ${PACKAGE}, withdrawable with ${OWNER_BADGE}.
+# After commit: put the new component address in vars.<network>.json (DEV_FEE_COLLECTOR) and in the web config.
+CALL_FUNCTION
+    Address("${PACKAGE}")
+    "DevFeeCollector"
+    "instantiate"
+    Address("${OWNER_BADGE}")
+;

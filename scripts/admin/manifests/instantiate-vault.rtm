@@ -1,0 +1,27 @@
+# New PolicyVault v3 from ${PACKAGE}.
+#   Owner badge (PVOB) → the admin account (the signer). Agent badge (AWB #1#) → ${AGENT_ACCOUNT}.
+#   Required: --var AGENT_ACCOUNT=account_rdx1...   (the agent / notarizer account from `agent-wallet init`)
+#   Defaults (vars.<network>.json, override with --var): VAULT_DEFAULT_MAX, VAULT_DEFAULT_CAP,
+#   VAULT_NFT_CAP, VAULT_FEE_CAP, AGENT_NAME.
+# Token limits: add Tuple(Address("resource_..."), Decimal("max"), Decimal("cap")) entries to the first Array.
+# Whitelist: add Tuple("name", Address("account_...")) entries to the second Array (the agent account is added automatically).
+CALL_FUNCTION
+    Address("${PACKAGE}")
+    "PolicyVault"
+    "instantiate"
+    Decimal("${VAULT_DEFAULT_MAX}")
+    Decimal("${VAULT_DEFAULT_CAP}")
+    Array<Tuple>()
+    ${VAULT_NFT_CAP}u64
+    Decimal("${VAULT_FEE_CAP}")
+    Array<Tuple>()
+    "${AGENT_NAME}"
+    Address("${DAPP_DEFINITION}")
+    Address("${DEV_FEE_COLLECTOR}")
+    Address("${AGENT_ACCOUNT}")
+;
+CALL_METHOD
+    Address("${ADMIN_ACCOUNT}")
+    "deposit_batch"
+    Expression("ENTIRE_WORKTOP")
+;

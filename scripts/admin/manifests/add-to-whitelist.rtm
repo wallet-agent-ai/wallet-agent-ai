@@ -1,0 +1,15 @@
+# Owner adds an account to a vault's whitelist directly (no agent request needed).
+#   --var VAULT=component_rdx1...  --var VAULT_OWNER_BADGE=resource_rdx1...
+#   --var WL_NAME=ecpert  --var WL_ADDRESS=account_rdx1...
+CALL_METHOD
+    Address("${ADMIN_ACCOUNT}")
+    "create_proof_of_amount"
+    Address("${VAULT_OWNER_BADGE}")
+    Decimal("1")
+;
+CALL_METHOD
+    Address("${VAULT}")
+    "add_to_whitelist"
+    "${WL_NAME}"
+    Address("${WL_ADDRESS}")
+;

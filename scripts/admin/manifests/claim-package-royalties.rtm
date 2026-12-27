@@ -1,0 +1,15 @@
+# Claims the XRD royalties accumulated by the package into the admin account.
+CALL_METHOD
+    Address("${ADMIN_ACCOUNT}")
+    "create_proof_of_non_fungibles"
+    Address("${OWNER_BADGE}")
+    Array<NonFungibleLocalId>(NonFungibleLocalId("${OWNER_BADGE_ID}"))
+;
+CLAIM_PACKAGE_ROYALTIES
+    Address("${PACKAGE}")
+;
+CALL_METHOD
+    Address("${ADMIN_ACCOUNT}")
+    "deposit_batch"
+    Expression("ENTIRE_WORKTOP")
+;

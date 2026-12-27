@@ -1,0 +1,28 @@
+# Package metadata. Override any value with --var, e.g. --var NAME="Agent Wallet Ai Package V5.0"
+# Defaults come from vars.<network>.json (PACKAGE_NAME, PACKAGE_DESCRIPTION).
+CALL_METHOD
+    Address("${ADMIN_ACCOUNT}")
+    "create_proof_of_non_fungibles"
+    Address("${OWNER_BADGE}")
+    Array<NonFungibleLocalId>(NonFungibleLocalId("${OWNER_BADGE_ID}"))
+;
+SET_METADATA
+    Address("${PACKAGE}")
+    "name"
+    Enum<Metadata::String>("${PACKAGE_NAME}")
+;
+SET_METADATA
+    Address("${PACKAGE}")
+    "description"
+    Enum<Metadata::String>("${PACKAGE_DESCRIPTION}")
+;
+SET_METADATA
+    Address("${PACKAGE}")
+    "tags"
+    Enum<Metadata::StringArray>(Array<String>("wallet", "agent", "ai", "radix"))
+;
+SET_METADATA
+    Address("${PACKAGE}")
+    "dapp_definition"
+    Enum<Metadata::Address>(Address("${DAPP_DEFINITION}"))
+;

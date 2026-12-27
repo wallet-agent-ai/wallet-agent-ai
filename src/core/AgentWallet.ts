@@ -8,12 +8,32 @@ import {
   ConditionalOrder,
   NetworkConfig,
   SupportedAsset,
+  VaultLimits,
+  VaultConfig,
+  PendingAction,
 } from "../types";
 import { AGGRClient, SwapQuote } from "./AGGRClient";
 import { RadixClient } from "./RadixClient";
 import { NETWORK_CONFIG } from "../network-config.js";
-import { KNOWN_TOKENS, resolveTokenAddress } from "../mcp/known-pools.js";
+import { KNOWN_TOKENS } from "../mcp/known-pools.js";
+import {
+  AgentManifestContext,
+  DEFAULT_NOTARIZER_FEE_LOCK,
+  DEFAULT_VAULT_FEE_LOCK,
+  agentPreamble,
+  vaultProof,
+  withoutVaultFeeLock,
+  isVaultFeeCapError,
+  manifestString,
+  manifestAddress,
+  manifestDecimal,
+} from "./manifests";
 
+/** Dev fee taken by PolicyVault v3 on every fungible outflow (0.2 %, rounded down). */
+export const VAULT_DEV_FEE_RATE = 0.002;
+
+/** Result of a transfer that needs the owner's approval. */
+const PENDING_TX_ID = "pending_owner_approval";
 
 export class AgentWallet {
   private config: AgentWalletConfig;
@@ -22,96 +42,101 @@ export class AgentWallet {
   private activeOrders: Map<string, () => void>;
   private radixClient: RadixClient;
 
+  constructor(config: AgentWalletConfig) {
+    const network = config.network ?? "mainnet";
+    if (!NETWORK_CONFIG[network]) {
+      throw new Error(`[AgentWallet] Invalid network "${network}". Valid options: mainnet, stokenet, localnet`);
+    }
 
-constructor(config: AgentWalletConfig) {
-  const network = config.network ?? "mainnet";
-  
-  if (!NETWORK_CONFIG[network]) {
-    throw new Error(
-      `[AgentWallet] Invalid network "${network}". Valid options: mainnet, stokenet, localnet`
-    );
-  }
+    this.config = { ...config, network };
+    this.networkConfig = NETWORK_CONFIG[network];
+    this.activeOrders = new Map();
 
-  this.config = { ...config, network };
-  this.networkConfig = NETWORK_CONFIG[network];
-  this.activeOrders = new Map();
+    if (config.aggrConfig) {
+      this.aggrClient = new AGGRClient(config.aggrConfig);
+    }
 
-  if (config.aggrConfig) {
-    this.aggrClient = new AGGRClient(config.aggrConfig);
-  }
-
-if (config.notarizerPrivateKey) {
-  this.radixClient = new RadixClient(config.notarizerPrivateKey, this.networkConfig);
-} else {
-  this.radixClient = RadixClient.fromKeystore(this.networkConfig);
-}
-
-}
-    get agentConfig() {
-       return {
-         vaultAddress:         this.config.componentAddress,
-         notarizerAddress:     this.config.notarizerAddress ?? RadixClient.getAddress(),
-         badgeResourceAddress: this.config.badgeResourceAddress,
-         badgeLocalId:         this.config.badgeLocalId ?? "#1#",
-       };
-     }
-
-
-  private async checkFunds(): Promise<void> {
-    try {
-      const config = await this.getConfig();
-      const balance = await this.getBalance();
-      const warnings: string[] = [];
-  
-      const xrdBalance = balance.balances["XRD"] ?? 0; 
-      const threshold = config.maxPerTransaction + 10;
-  
-      if (xrdBalance < threshold) {
-        warnings.push(
-          `Low funds in component: ${xrdBalance} XRD. Minimum recommended: ${threshold} XRD`
-        );
-      }
-  
-      if (warnings.length > 0 && this.config.onLowFunds) {
-        this.config.onLowFunds(warnings);
-      }
-    } catch (err) {
-      console.error("[AgentWallet] checkFunds error:", err);
+    if (config.notarizerPrivateKey) {
+      this.radixClient = new RadixClient(config.notarizerPrivateKey, this.networkConfig);
+    } else {
+      this.radixClient = RadixClient.fromKeystore(this.networkConfig);
     }
   }
 
+  get agentConfig() {
+    return {
+      vaultAddress: this.config.componentAddress,
+      notarizerAddress: this.config.notarizerAddress ?? RadixClient.getAddress(),
+      badgeResourceAddress: this.config.badgeResourceAddress,
+      badgeLocalId: this.config.badgeLocalId ?? "#1#",
+      notarizerFeeLock: this.config.notarizerFeeLock ?? DEFAULT_NOTARIZER_FEE_LOCK,
+      vaultFeeLock: this.config.vaultFeeLock ?? DEFAULT_VAULT_FEE_LOCK,
+    };
+  }
 
-  // Obtiene la dirección del resource de un asset
-  // Fuente única de verdad: KNOWN_TOKENS en known-pools.ts
-getAssetAddress(asset: SupportedAsset): string {
-  const assetStr = asset.toString();
-  
-  // 1. Si ya es una resource address → devolver directamente
-  if (assetStr.startsWith("resource_")) return assetStr;
+  /** Context for `agentPreamble` with this wallet's addresses and fee settings. */
+  private manifestContext(): AgentManifestContext {
+    return this.agentConfig;
+  }
 
-  // 2. Buscar en KNOWN_TOKENS por símbolo (case insensitive)
-  const known = KNOWN_TOKENS.find(
-    t => t.symbol.toUpperCase() === assetStr.toUpperCase()
-  );
-  if (known) return known.address;
+  // ─── Assets ─────────────────────────────────────────────────────────────────
 
-  throw new Error(
-    `[AgentWallet] Asset "${asset}" not found in KNOWN_TOKENS. Add it to known-pools.ts.`
-  );
-}
+  // Resource address of an asset. Single source of truth: KNOWN_TOKENS in known-pools.ts
+  getAssetAddress(asset: SupportedAsset): string {
+    const assetStr = asset.toString();
+    if (assetStr.startsWith("resource_")) return assetStr;
 
-// Lista todos los assets disponibles desde KNOWN_TOKENS
-listAssets(): string[] {
-  return KNOWN_TOKENS.map(t => t.symbol);
-}
+    const known = KNOWN_TOKENS.find((t) => t.symbol.toUpperCase() === assetStr.toUpperCase());
+    if (known) return known.address;
 
+    throw new Error(`[AgentWallet] Asset "${asset}" not found in KNOWN_TOKENS. Add it to known-pools.ts.`);
+  }
 
+  listAssets(): string[] {
+    return KNOWN_TOKENS.map((t) => t.symbol);
+  }
 
-  // Consulta el balance del PolicyVault
-async getBalance(): Promise<BalanceResult> {
-  const response = await fetch(
-    `${this.networkConfig.gatewayUrl}/state/entity/details`,
-    {
+  // ─── Read-only calls ────────────────────────────────────────────────────────
+
+  /**
+   * Calls a read-only vault method through a Gateway preview and returns its programmatic JSON.
+   * `args` is the manifest text of the arguments, e.g. `Address("resource_rdx1...")`.
+   */
+  private async callView(method: string, args = ""): Promise<any> {
+    const manifest = `CALL_METHOD
+    Address("${this.config.componentAddress}")
+    "${method}"
+    ${args}
+;
+`;
+    const response = await fetch(`${this.networkConfig.gatewayUrl}/transaction/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        manifest,
+        start_epoch_inclusive: 1,
+        end_epoch_exclusive: 100,
+        nonce: 1,
+        signer_public_keys: [],
+        notary_public_key: {
+          key_type: "EddsaEd25519",
+          key_hex: "0000000000000000000000000000000000000000000000000000000000000001",
+        },
+        notary_is_signatory: true,
+        tip_percentage: 0,
+        flags: { use_free_credit: true, assume_all_signature_proofs: true, skip_epoch_check: true },
+      }),
+    });
+    const data = await response.json();
+    if (data?.receipt?.status !== "Succeeded") {
+      throw new Error(`[AgentWallet] ${method} failed: ${data?.receipt?.error_message ?? JSON.stringify(data).slice(0, 300)}`);
+    }
+    return data.receipt.output?.[0]?.programmatic_json;
+  }
+
+  // Balances of the PolicyVault
+  async getBalance(): Promise<BalanceResult> {
+    const response = await fetch(`${this.networkConfig.gatewayUrl}/state/entity/details`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -123,384 +148,467 @@ async getBalance(): Promise<BalanceResult> {
           non_fungible_include_metadata: true,
         },
       }),
+    });
+
+    const data = await response.json();
+    const item = data?.items?.[0];
+    const fungibles = item?.fungible_resources?.items || [];
+    const nonFungibles = item?.non_fungible_resources?.items || [];
+
+    const balances: Partial<Record<string, number>> = {};
+    const resources: Array<{ symbol: string; resourceAddress: string; amount: number }> = [];
+
+    for (const resource of fungibles) {
+      const metadata = resource.explicit_metadata?.items || [];
+      const symbol = metadata.find((m: any) => m.key === "symbol")?.value?.typed?.value;
+      const amount = parseFloat(resource.vaults?.items?.[0]?.amount || "0");
+      if (amount <= 0) continue;
+      const resourceAddress: string = resource.resource_address;
+      const label = symbol ?? resourceAddress;
+      balances[label] = amount;
+      resources.push({ symbol: label, resourceAddress, amount });
     }
-  );
 
-  const data = await response.json();
-  const item = data?.items?.[0];
-  const fungibles = item?.fungible_resources?.items || [];
-  const nonFungibles = item?.non_fungible_resources?.items || [];
+    const nfts: Array<{ name: string; resourceAddress: string; ids: string[] }> = [];
+    for (const nf of nonFungibles) {
+      const resourceAddress: string = nf.resource_address;
+      const metadata = nf.explicit_metadata?.items || [];
+      const symbol = metadata.find((m: any) => m.key === "symbol")?.value?.typed?.value;
+      const name = metadata.find((m: any) => m.key === "name")?.value?.typed?.value;
+      const label = symbol ?? name ?? resourceAddress;
+      for (const vault of nf.vaults?.items || []) {
+        const ids: string[] = vault.items || [];
+        if (ids.length === 0) continue;
+        nfts.push({ name: label, resourceAddress, ids });
+      }
+    }
 
-  const balances: Partial<Record<string, number>> = {};
-  const resources: Array<{ symbol: string; resourceAddress: string; amount: number }> = [];
-
-  for (const resource of fungibles) {
-    
-    const metadata = resource.explicit_metadata?.items || [];
-    const symbol = metadata.find((m: any) => m.key === "symbol")?.value?.typed?.value;
-    const amount = parseFloat(resource.vaults?.items?.[0]?.amount || "0");
-    if (amount <= 0) continue;
-    const resourceAddress: string = resource.resource_address;
-    const label = symbol ?? resourceAddress;
-    balances[label] = amount;
-    resources.push({ symbol: label, resourceAddress, amount });
+    return { balances, resources, nfts, componentAddress: this.config.componentAddress, timestamp: new Date() };
   }
 
-const nfts: Array<{ name: string; resourceAddress: string; ids: string[] }> = [];
-
-for (const nf of nonFungibles) {
-  const resourceAddress: string = nf.resource_address;
-  const metadata = nf.explicit_metadata?.items || [];
-  const symbol = metadata.find((m: any) => m.key === "symbol")?.value?.typed?.value;
-  const name = metadata.find((m: any) => m.key === "name")?.value?.typed?.value;
-  const label = symbol ?? name ?? resourceAddress;
-  const vaultItems = nf.vaults?.items || [];
-  for (const vault of vaultItems) {
-    const ids: string[] = vault.items || [];
-    if (ids.length === 0) continue;
-    nfts.push({ name: label, resourceAddress, ids });
+  /** General vault configuration: default limits, NFT and fee caps, frozen flag, active agents. */
+  async getVaultConfig(): Promise<VaultConfig> {
+    const out = await this.callView("get_config");
+    const [limits, nftCap, feeCap, frozen, agents] = out?.fields ?? [];
+    return {
+      defaultMaxPerTransaction: parseFloat(limits?.fields?.[0]?.value ?? "0"),
+      defaultDailyCap: parseFloat(limits?.fields?.[1]?.value ?? "0"),
+      nftDailyCap: parseInt(nftCap?.value ?? "0", 10),
+      feeDailyCap: parseFloat(feeCap?.value ?? "0"),
+      frozen: frozen?.value === true,
+      activeAgentIds: (agents?.elements ?? []).map((e: any) => String(e.value)),
+    };
   }
-}
 
-  return {
-    balances,
-    resources,
-    nfts,
-    componentAddress: this.config.componentAddress,
-    timestamp: new Date(),
-  };
-}
-
-
-  // Transfiere assets a una dirección — el agente presenta su badge automáticamente
-async transfer(params: TransferParams): Promise<TransferResult> {
-  const assetAddress = this.getAssetAddress(params.asset);
-  const badgeLocalId = this.config.badgeLocalId ?? "#1#";
-
-  // 1. Obtener configuración actual del contrato
-  const config = await this.getConfig();
-  
-  // 2. VALIDAR FROZEN
-  if (config.frozen) {
-    throw new Error(
-      `[AgentWallet] Contract is frozen. No transfers allowed.`
-    );
+  /** Limits that apply to one asset (its own or the default) and what was spent today. */
+  async getLimits(asset: SupportedAsset = "XRD"): Promise<VaultLimits> {
+    const resourceAddress = this.getAssetAddress(asset);
+    const out = await this.callView("get_limits", `Address("${manifestAddress(resourceAddress, "asset")}")`);
+    const [limits, own, spent] = out?.fields ?? [];
+    const maxPerTransaction = parseFloat(limits?.fields?.[0]?.value ?? "0");
+    const dailyCap = parseFloat(limits?.fields?.[1]?.value ?? "0");
+    const spentToday = parseFloat(spent?.value ?? "0");
+    return {
+      resourceAddress,
+      maxPerTransaction,
+      dailyCap,
+      spentToday,
+      remainingToday: Math.max(0, dailyCap - spentToday),
+      ownLimits: own?.value === true,
+    };
   }
-  // 3. VALIDAR MULTISIG THRESHOLD PRIMERO
-// Si supera el umbral del owner — necesita aprobación del owner
 
-let manifest: string;
-if (config.multisigThreshold && params.amount > config.multisigThreshold) {
-  console.log(`[AgentWallet] Amount ${params.amount} exceeds multisig threshold (${config.multisigThreshold}). Requesting owner approval...`);
-  await this.requestLargeTransfer({
-    to: params.to,
-    amount: params.amount,
-    asset: params.asset,
-    reason: params.reason,
-  });
-  return {
-    txId: "pending_owner_approval",
-    amount: params.amount,
-    asset: params.asset,
-    to: params.to,
-    reason: params.reason,
-    timestamp: new Date(),
-    success: false,
-  };
-}
+  /**
+   * Limits of one asset plus the frozen flag, in the v2 shape the tools already use.
+   * v3 has no separate multisig threshold: anything above maxPerTransaction needs the owner,
+   * so multisigThreshold === maxPerTransaction.
+   */
+  async getConfig(asset: SupportedAsset = "XRD"): Promise<{
+    asset: string;
+    maxPerTransaction: number;
+    multisigThreshold: number;
+    dailyCap: number;
+    spentToday: number;
+    remainingToday: number;
+    ownLimits: boolean;
+    frozen: boolean;
+    nftDailyCap: number;
+    feeDailyCap: number;
+  }> {
+    const [limits, vault] = await Promise.all([this.getLimits(asset), this.getVaultConfig()]);
+    return {
+      asset: asset.toString(),
+      maxPerTransaction: limits.maxPerTransaction,
+      multisigThreshold: limits.maxPerTransaction,
+      dailyCap: limits.dailyCap,
+      spentToday: limits.spentToday,
+      remainingToday: limits.remainingToday,
+      ownLimits: limits.ownLimits,
+      frozen: vault.frozen,
+      nftDailyCap: vault.nftDailyCap,
+      feeDailyCap: vault.feeDailyCap,
+    };
+  }
 
+  /** Every resource with its own limits (the rest use the default limits). */
+  async getTokenLimits(): Promise<Array<{ resourceAddress: string; maxPerTransaction: number; dailyCap: number }>> {
+    const out = await this.callView("get_token_limits");
+    return (out?.elements ?? []).map((t: any) => ({
+      resourceAddress: String(t.fields?.[0]?.value ?? ""),
+      maxPerTransaction: parseFloat(t.fields?.[1]?.fields?.[0]?.value ?? "0"),
+      dailyCap: parseFloat(t.fields?.[1]?.fields?.[1]?.value ?? "0"),
+    }));
+  }
 
+  async getWhitelist(): Promise<{ name: string; address: string }[]> {
+    const out = await this.callView("get_whitelist");
+    return (out?.elements ?? []).map((item: any) => ({
+      name: item.fields?.[0]?.value ?? "",
+      address: item.fields?.[1]?.value ?? "",
+    }));
+  }
 
-// 4. VALIDAR MAX PER TRANSACTION
-// Si supera el límite del agente pero NO el del owner — pedir aprobación igual
-else if (params.amount > config.maxPerTransaction) {
-  console.log(`[AgentWallet] Amount ${params.amount} exceeds max per transaction (${config.maxPerTransaction}). Requesting owner approval...`);
-  await this.requestLargeTransfer({
-    to: params.to,
-    amount: params.amount,
-    asset: params.asset,
-    reason: params.reason,
-  });
-  return {
-    txId: "pending_owner_approval",
-    amount: params.amount,
-    asset: params.asset,
-    to: params.to,
-    reason: params.reason,
-    timestamp: new Date(),
-    success: false,
-  };
-}
-// 5. TRANSFERENCIA NORMAL — dentro de los límites del agente
-else {
-  console.log(`[AgentWallet] Amount ${params.amount} within agent limits. Normal transfer.`);
-  manifest = this.buildTransferManifest(
-    params.to,
-    assetAddress,
-    params.amount,
-    this.config.badgeResourceAddress,
-    badgeLocalId
-  );
-}
+  async getPendingAction(): Promise<PendingAction | null> {
+    const out = await this.callView("get_pending_action");
+    if (!out || String(out.variant_id) === "0") return null; // Option::None
+    const action = out.fields?.[0];
+    const f = action?.fields ?? [];
+    switch (String(action?.variant_id)) {
+      case "0": {
+        const t = f[0]?.fields ?? [];
+        return {
+          kind: "Transfer",
+          to: t[0]?.value,
+          amount: t[1]?.value,
+          asset: t[2]?.value,
+          reason: t[3]?.value,
+          requestedAtEpoch: t[4]?.value,
+        };
+      }
+      case "1":
+        return { kind: "WhitelistAdd", name: f[0]?.value, address: f[1]?.value, reason: f[2]?.value };
+      case "2":
+        return {
+          kind: "SetLimits",
+          resource: String(f[0]?.variant_id) === "1" ? f[0]?.fields?.[0]?.value : null,
+          maxPerTransaction: f[1]?.value,
+          dailyCap: f[2]?.value,
+          reason: f[3]?.value,
+        };
+      case "3":
+        return {
+          kind: "Custom",
+          actionType: f[0]?.value,
+          description: f[1]?.value,
+          payload: f[2]?.value,
+          requestedAtEpoch: f[3]?.value,
+        };
+      default:
+        throw new Error(`[AgentWallet] Unknown pending action variant: ${JSON.stringify(action).slice(0, 200)}`);
+    }
+  }
 
-  // 5. Enviar la transacción
-    let txId!: string;   
+  /** v2 shape of the pending transfer (only Transfer actions). Prefer getPendingAction(). */
+  async getPendingTransfer(): Promise<{
+    hasPending: boolean;
+    to?: string;
+    amount?: string;
+    asset?: string;
+    reason?: string;
+    requestedAtEpoch?: string;
+  } | null> {
+    const pending = await this.getPendingAction();
+    if (!pending || pending.kind !== "Transfer") return { hasPending: false };
+    return { hasPending: true, ...pending };
+  }
+
+  private async checkFunds(): Promise<void> {
     try {
-      txId = await this.submitManifest(manifest);
-      console.log("[AgentWallet] TX submitted:", txId);
+      const limits = await this.getLimits("XRD");
+      const balance = await this.getBalance();
+      const xrdBalance = balance.balances["XRD"] ?? 0;
+      const threshold = limits.maxPerTransaction + 10;
+      if (xrdBalance < threshold && this.config.onLowFunds) {
+        this.config.onLowFunds([`Low funds in component: ${xrdBalance} XRD. Minimum recommended: ${threshold} XRD`]);
+      }
     } catch (err) {
-      console.error("[AgentWallet] submitManifest ERROR:", err);
-      throw err;
+      console.error("[AgentWallet] checkFunds error:", err);
+    }
+  }
+
+  // ─── Transfers ──────────────────────────────────────────────────────────────
+
+  /**
+   * Sends `amount` of `asset` to a whitelisted account. The contract deposits it itself and
+   * keeps the 0.2 % dev fee, so the recipient gets amount × 0.998.
+   * Above the asset's per-transaction limit, or above what is left of today's cap, it files a
+   * pending Transfer for the owner instead (txId "pending_owner_approval", success false).
+   */
+  async transfer(params: TransferParams): Promise<TransferResult> {
+    const assetAddress = this.getAssetAddress(params.asset);
+    manifestAddress(params.to, "destination");
+
+    const config = await this.getConfig(params.asset);
+    if (config.frozen) {
+      throw new Error("[AgentWallet] Contract is frozen. No transfers allowed.");
     }
 
-  this.checkFunds().catch(console.error);
-  return {
-    txId,
-    amount: params.amount,
-    asset: params.asset,
-    to: params.to,
-    reason: params.reason,
-    timestamp: new Date(),
-    success: true,
-  };
-}
+    const whitelist = await this.getWhitelist();
+    if (!whitelist.some((w) => w.address === params.to)) {
+      throw new Error(
+        `[AgentWallet] Destination ${params.to} is not in the vault whitelist. ` +
+          `Ask the owner to add it (requestAction WhitelistAdd) before transferring.`,
+      );
+    }
 
-// Agent need these to know the limits 
-async getConfig(): Promise<{
-  maxPerTransaction: number;
-  multisigThreshold: number;
-  dailyCap: number;
-  frozen: boolean;
-}> {
-  try {
-    // Usar el endpoint correcto
-    const response = await fetch(
-      `${this.networkConfig.gatewayUrl}/state/entity/details`,
-      {
+    if (params.amount > config.maxPerTransaction || params.amount > config.remainingToday) {
+      const why =
+        params.amount > config.maxPerTransaction
+          ? `exceeds max per transaction (${config.maxPerTransaction})`
+          : `exceeds what is left of today's cap (${config.remainingToday} of ${config.dailyCap})`;
+      console.log(`[AgentWallet] Amount ${params.amount} ${why}. Requesting owner approval...`);
+      await this.requestTransferApproval(params);
+      return {
+        txId: PENDING_TX_ID,
+        amount: params.amount,
+        asset: params.asset,
+        to: params.to,
+        reason: params.reason,
+        timestamp: new Date(),
+        success: false,
+      };
+    }
+
+    const manifest = `${agentPreamble(this.manifestContext())}
+${vaultProof("transfer_proof")}
+CALL_METHOD
+    Address("${this.config.componentAddress}")
+    "transfer"
+    Address("${params.to}")
+    Decimal("${manifestDecimal(params.amount)}")
+    Address("${assetAddress}")
+    ${manifestString(params.reason)}
+    Proof("transfer_proof")
+;
+`;
+    const txId = await this.submitManifest(manifest);
+    console.log("[AgentWallet] TX committed:", txId);
+    this.checkFunds().catch(console.error);
+    return {
+      txId,
+      amount: params.amount,
+      asset: params.asset,
+      to: params.to,
+      reason: params.reason,
+      timestamp: new Date(),
+      success: true,
+    };
+  }
+
+  // ─── Owner-approved actions ─────────────────────────────────────────────────
+
+  /** Files a request_action. Only one can be pending at a time; the owner approves or rejects it. */
+  private async submitRequestAction(actionManifestValue: string): Promise<string> {
+    const manifest = `${agentPreamble(this.manifestContext())}
+${vaultProof("request_proof")}
+CALL_METHOD
+    Address("${this.config.componentAddress}")
+    "request_action"
+    ${actionManifestValue}
+    Proof("request_proof")
+;
+`;
+    return this.submitManifest(manifest);
+  }
+
+  /** Pending Transfer (variant 0). On approval the contract deposits it into `to` (minus 0.2 %). */
+  async requestTransferApproval(params: TransferParams): Promise<{ requested: boolean; txId: string; to: string; amount: number; asset: string; reason: string }> {
+    const assetAddress = this.getAssetAddress(params.asset);
+    const txId = await this.submitRequestAction(`Enum<0u8>(
+        Tuple(
+            Address("${manifestAddress(params.to, "destination")}"),
+            Decimal("${manifestDecimal(params.amount)}"),
+            Address("${assetAddress}"),
+            ${manifestString(params.reason)},
+            0u64
+        )
+    )`);
+    console.log(`[AgentWallet] Transfer approval requested: ${params.amount} ${params.asset} → ${params.to}. Owner approval required.`);
+    this.checkFunds().catch(console.error);
+    return { requested: true, txId, to: params.to, amount: params.amount, asset: params.asset.toString(), reason: params.reason };
+  }
+
+  /** v2 name of requestTransferApproval, kept for existing integrations. */
+  async requestLargeTransfer(params: TransferParams): Promise<{ requested: boolean; to: string; amount: number; asset: string; reason: string }> {
+    return this.requestTransferApproval(params);
+  }
+
+  /** Pending WhitelistAdd (variant 1). */
+  async requestWhitelistAdd(params: { name: string; address: string; reason: string }): Promise<string> {
+    return this.submitRequestAction(`Enum<1u8>(
+        ${manifestString(params.name)},
+        Address("${manifestAddress(params.address)}"),
+        ${manifestString(params.reason)}
+    )`);
+  }
+
+  /** Pending SetLimits (variant 2). `asset` undefined/null = change the default limits. */
+  async requestSetLimits(params: { asset?: SupportedAsset | null; maxPerTransaction: number; dailyCap: number; reason: string }): Promise<string> {
+    const resource = params.asset ? `Enum<1u8>(Address("${this.getAssetAddress(params.asset)}"))` : "Enum<0u8>()";
+    const max = params.maxPerTransaction === 0 ? "0" : manifestDecimal(params.maxPerTransaction, "maxPerTransaction");
+    const cap = params.dailyCap === 0 ? "0" : manifestDecimal(params.dailyCap, "dailyCap");
+    return this.submitRequestAction(`Enum<2u8>(
+        ${resource},
+        Decimal("${max}"),
+        Decimal("${cap}"),
+        ${manifestString(params.reason)}
+    )`);
+  }
+
+  /** Pending Custom (variant 3). Approving it only records the owner's consent on-chain. */
+  async requestCustomAction(params: { actionType: string; description: string; payload?: string }): Promise<string> {
+    return this.submitRequestAction(`Enum<3u8>(
+        ${manifestString(params.actionType)},
+        ${manifestString(params.description)},
+        ${manifestString(params.payload ?? "")},
+        0u64
+    )`);
+  }
+
+  /**
+   * Polls the vault's transactions until the owner approves or rejects the pending action.
+   * Calls onTransferApproved / onTransferRejected from the config. Returns a stop function.
+   */
+  waitForOwnerApproval(
+    pendingDetails: { to: string; amount: string; asset: string; reason: string },
+    intervalMs: number = 30000,
+  ): () => void {
+    let active = true;
+    let fromStateVersion = 0;
+
+    const fetchTxs = async (limit: number) => {
+      const response = await fetch(`${this.networkConfig.gatewayUrl}/stream/transactions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          addresses: [this.config.componentAddress],
+          affected_global_entities_filter: [this.config.componentAddress],
+          limit_per_page: limit,
+          order: "Desc",
+          kind_filter: "User",
+          opt_ins: { manifest_instructions: true },
         }),
-      }
-    );
-
-    const data = await response.json();
-    // Extraer los fields del state
-    const fields = data?.items?.[0]?.details?.state?.fields ?? [];
-    
-    // Buscar los valores por field_name
-    let maxPerTransaction = 100;
-    let multisigThreshold = 500;
-    let dailyCap = 1000;
-    let frozen = false;
-    
-    for (const field of fields) {
-      switch (field.field_name) {
-        case "max_per_transaction":
-          maxPerTransaction = parseFloat(field.value);
-          break;
-        case "multisig_threshold":
-          multisigThreshold = parseFloat(field.value);
-          break;
-        case "daily_cap":
-          dailyCap = parseFloat(field.value);
-          break;
-        case "frozen":
-          frozen = field.value === true;
-          break;
-      }
-    }
-    
-    console.log("  ✅ Config get from  agent component:");
-    console.log(`  📈 Max for transaction: ${maxPerTransaction}`);
-    console.log(`  🔐 Multisig level: ${multisigThreshold}`);
-    console.log(`  💰 Dairy limit: ${dailyCap}`);
-    console.log(`  ❄️  Frozen: ${frozen}`);
-    
-    return {
-      maxPerTransaction,
-      multisigThreshold,
-      dailyCap,
-      frozen,
+      });
+      const data = await response.json();
+      return (data?.items || []) as any[];
     };
-    
-  } catch (error) {
-    console.error("❌ Error when consult the endpoint:", error);
-  }
-  
-  // Fallback en caso de error
-  return {
-    maxPerTransaction: 100,
-    multisigThreshold: 500,
-    dailyCap: 1000,
-    frozen: false,
-  };
-}
 
+    const init = async () => {
+      try {
+        const items = await fetchTxs(1);
+        fromStateVersion = items[0]?.state_version ?? 0;
+        console.log(`[AgentWallet] waitForOwnerApproval — starting from state_version: ${fromStateVersion}`);
+      } catch (err) {
+        console.error("[AgentWallet] waitForOwnerApproval init error:", err);
+      }
+      setTimeout(checkResult, intervalMs);
+    };
 
-// ─── Pending Transfer — Large TX que requiere aprobación del owner ─────────
-
-async requestLargeTransfer(params: {
-  to: string;
-  amount: number;
-  asset: SupportedAsset;
-  reason: string;
-}): Promise<{ requested: boolean; to: string; amount: number; asset: string; reason: string }> {
-  const assetAddress = this.getAssetAddress(params.asset);
-  const badgeLocalId = this.config.badgeLocalId ?? "#1#";
-
-const notarizer = this.config.notarizerAddress ?? RadixClient.getAddress();
-
-  const manifest = `
-CALL_METHOD
-    Address("${notarizer}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${this.config.componentAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizer}")
-    "create_proof_of_non_fungibles"
-    Address("${this.config.badgeResourceAddress}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${badgeLocalId}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
-CALL_METHOD
-    Address("${this.config.componentAddress}")
-    "request_large_transfer"
-    Address("${params.to}")
-    Decimal("${params.amount}")
-    Address("${assetAddress}")
-    "${params.reason}"
-    Proof("agent_proof")
-;
-`;
-  
-  await this.submitManifest(manifest);
-
-  this.checkFunds().catch(console.error);
-  
-  console.log(`[AgentWallet] Large transfer requested:`);
-  console.log(`   To: ${params.to}`);
-  console.log(`   Amount: ${params.amount} ${params.asset}`);
-  console.log(`   Reason: ${params.reason}`);
-  console.log(`   ⚠️  Owner approval required — check the web dashboard`);
-
-  return {
-    requested: true,
-    to: params.to,
-    amount: params.amount,
-    asset: params.asset,
-    reason: params.reason,
-  };
-}
-
-async getPendingTransfer(): Promise<{
-  hasPending: boolean;
-  to?: string;
-  amount?: string;
-  asset?: string;
-  reason?: string;
-  requestedAtEpoch?: string;
-} | null> {
-
-
-
-const manifest = `
-CALL_METHOD
-    Address("${this.config.componentAddress}")
-    "get_pending_transfer"
-;
-`;
-
-  const response = await fetch(
-    `${this.networkConfig.gatewayUrl}/transaction/preview`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        manifest,
-        start_epoch_inclusive: 1,
-        end_epoch_exclusive: 100,
-        nonce: 1,
-        signer_public_keys: [],
-        notary_public_key: {
-          key_type: "EddsaEd25519",
-          key_hex: "0000000000000000000000000000000000000000000000000000000000000001"
-        },
-        notary_is_signatory: true,
-        tip_percentage: 0,
-        flags: {
-          use_free_credit: true,
-          assume_all_signature_proofs: true,
-          skip_epoch_check: true
+    const checkResult = async () => {
+      if (!active) return;
+      try {
+        const items = await fetchTxs(10);
+        const newItems = items
+          .filter((tx) => tx.state_version > fromStateVersion && tx.transaction_status === "CommittedSuccess")
+          .sort((a, b) => a.state_version - b.state_version);
+        for (const tx of newItems) {
+          const instructions: string = tx.manifest_instructions || "";
+          if (/"approve_action"/.test(instructions)) {
+            active = false;
+            this.config.onTransferApproved?.(pendingDetails);
+            return;
+          }
+          if (/"reject_action"/.test(instructions)) {
+            active = false;
+            this.config.onTransferRejected?.(pendingDetails);
+            return;
+          }
         }
-      })
-    }
-  );
+      } catch (err) {
+        console.error("[AgentWallet] waitForOwnerApproval error:", err);
+      }
+      if (active) setTimeout(checkResult, intervalMs);
+    };
 
-  const data = await response.json();
-  const output = data?.receipt?.output?.[0]?.programmatic_json;
-
-  if (!output || output.variant_id === "0") {
-    return { hasPending: false };
+    init();
+    return () => {
+      active = false;
+    };
   }
 
-  const fields = output?.fields?.[0]?.fields;
-  return {
-    hasPending: true,
-    to:                fields?.[0]?.value,
-    amount:            fields?.[1]?.value,
-    asset:             fields?.[2]?.value,
-    reason:            fields?.[3]?.value,
-    requestedAtEpoch:  fields?.[4]?.value,
-  };
-}
+  // ─── Swaps (AGGR) ───────────────────────────────────────────────────────────
 
-
-  
-//Ejecuta un swap a través del AGGR
-async swap(params: SwapParams): Promise<SwapResult> {
-  
-
+  async swap(params: SwapParams): Promise<SwapResult> {
     if (!this.aggrClient) {
-    throw new Error(
-      "[AgentWallet] AGGR not configured. Pass aggrConfig to use swap."
-    );
-  }
+      throw new Error("[AgentWallet] AGGR not configured. Pass aggrConfig to use swap.");
+    }
 
-  const fromAddress = this.getAssetAddress(params.fromAsset);
-  const toAddress = this.getAssetAddress(params.toAsset);
-  const badgeLocalId = this.config.badgeLocalId ?? "#1#";
+    const fromAddress = this.getAssetAddress(params.fromAsset);
+    const toAddress = this.getAssetAddress(params.toAsset);
 
-  // Descuentamos el fee del PolicyVault (0.1%) antes de llamar al AGGR
-  // para que el monto que llega al AGGR sea el real disponible
-  const FEE_RATE = 0.001;
-  const adjustedAmount = params.amount * (1 - FEE_RATE);
+    // transfer_liquidity keeps the 0.2 % dev fee (rounded down), so the bucket that reaches the
+    // AGGR is at least amount × 0.998. Quote exactly that.
+    const adjustedAmount = params.amount * (1 - VAULT_DEV_FEE_RATE);
+    const quote = await this.aggrClient.getSwapQuote(fromAddress, toAddress, adjustedAmount, this.config.componentAddress);
 
-  // Llamamos al AGGR con el monto ajustado y el PolicyVault como fromAddress
-  const quote = await this.aggrClient.getSwapQuote(
-    fromAddress,
-    toAddress,
-    adjustedAmount,
-    this.config.componentAddress
-  );
+    if ((this.config.aggrConfig as any)?.mockMode) {
+      console.log("[AgentWallet] SWAP MOCK — simulated result, no TX");
+      return {
+        txId: "mock_swap_" + Date.now(),
+        fromAsset: params.fromAsset,
+        toAsset: params.toAsset,
+        amountIn: params.amount,
+        amountOut: quote.outputTokens,
+        executedPrice: quote.outputTokens / params.amount,
+        reason: params.reason,
+        timestamp: new Date(),
+        success: true,
+      };
+    }
 
-  // VERSION MOCK 
-   //console.log("=== AGGR MANIFEST RAW ===");
-   //console.log(quote.manifest);
-   
-  if ((this.config.aggrConfig as any)?.mockMode) {
-    console.log("[AgentWallet] SWAP MOCK — simulando resultado sin TX");
+    // The AGGR manifest withdraws from and deposits back into the vault address. The vault's
+    // tokens leave through transfer_liquidity instead (limits + audit event), and whatever the
+    // route returns is deposited with deposit_any, so both of the AGGR's own calls on the vault
+    // are removed.
+    const vault = this.config.componentAddress.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const vaultCall = (methods: string) =>
+      new RegExp(`CALL_METHOD\\s+Address\\("${vault}"\\)\\s+"(?:${methods})"[^;]*;`, "g");
+    const aggrBody = quote.manifest
+      .replace(vaultCall("withdraw|lock_fee"), "")
+      .replace(vaultCall("deposit|deposit_batch|try_deposit_or_abort|try_deposit_batch_or_abort|try_deposit_or_refund|try_deposit_batch_or_refund"), "");
+
+    const manifest = `${agentPreamble(this.manifestContext())}
+${vaultProof("swap_proof")}
+CALL_METHOD
+    Address("${this.config.componentAddress}")
+    "transfer_liquidity"
+    Address("${this.config.componentAddress}")
+    Decimal("${manifestDecimal(params.amount)}")
+    Address("${fromAddress}")
+    ${manifestString(`swap ${params.fromAsset} to ${params.toAsset}: ${params.reason}`)}
+    Proof("swap_proof")
+;
+${aggrBody}
+CALL_METHOD
+    Address("${this.config.componentAddress}")
+    "deposit_any"
+    Expression("ENTIRE_WORKTOP")
+;
+`;
+
+    const txId = await this.submitManifest(manifest);
+    this.checkFunds().catch(console.error);
     return {
-      txId: "mock_swap_" + Date.now(),
+      txId,
       fromAsset: params.fromAsset,
       toAsset: params.toAsset,
       amountIn: params.amount,
@@ -511,73 +619,24 @@ async swap(params: SwapParams): Promise<SwapResult> {
       success: true,
     };
   }
-  // FIN MOCK 
 
-   const aggrManifest = quote.manifest;
-//
-  const withdrawPattern = /CALL_METHOD\s+Address\("[^"]+"\)\s+"withdraw"[^;]+;/;
-  const manifestWithoutWithdraw = aggrManifest.replace(withdrawPattern, "");
+  async getSwapQuote(fromAsset: string, toAsset: string, amount: number): Promise<{ outputTokens: number; price: number }> {
+    if (!this.aggrClient) {
+      throw new Error("[AgentWallet] AGGR not configured. Pass aggrConfig to use swap quotes.");
+    }
+    const quote = await this.aggrClient.getSwapQuote(
+      this.getAssetAddress(fromAsset),
+      this.getAssetAddress(toAsset),
+      amount,
+      this.config.componentAddress,
+    );
+    return { outputTokens: quote.outputTokens, price: quote.outputTokens / amount };
+  }
 
-const notarizer = this.config.notarizerAddress ?? RadixClient.getAddress();
-
-// Construimos el resto manifiesto
-const manifest = `
-CALL_METHOD
-    Address("${notarizer}")
-    "lock_fee"
-    Decimal("10")
-;
-CALL_METHOD
-    Address("${this.config.componentAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizer}")
-    "create_proof_of_non_fungibles"
-    Address("${this.config.badgeResourceAddress}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${badgeLocalId}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
-CALL_METHOD
-    Address("${this.config.componentAddress}")
-    "transfer"
-    Address("${this.config.componentAddress}")
-    Decimal("${params.amount}")
-    Address("${fromAddress}")
-    "swap ${params.fromAsset} to ${params.toAsset}"
-    Proof("agent_proof")
-;
-${manifestWithoutWithdraw}
-`;
-
-  const txId = await this.submitManifest(manifest);
-
-  this.checkFunds().catch(console.error);
-return {
-    txId,
-    fromAsset: params.fromAsset,
-    toAsset: params.toAsset,
-    amountIn: params.amount,
-    amountOut: quote.outputTokens,
-    executedPrice: quote.outputTokens / params.amount,
-    reason: params.reason,
-    timestamp: new Date(),
-    success: true,
-  };
-}
-
-
-
-
-  // Crea una orden condicional — ejecuta cuando se cumple el precio trigger
+  // Conditional order — runs the swap when the trigger price is crossed
   async createConditionalOrder(order: ConditionalOrder): Promise<string> {
     if (!this.aggrClient) {
-      throw new Error(
-        "[AgentWallet] AGGR not configured. Pass aggrConfig to use conditional orders."
-      );
+      throw new Error("[AgentWallet] AGGR not configured. Pass aggrConfig to use conditional orders.");
     }
 
     const orderId = `order_${Date.now()}`;
@@ -591,22 +650,14 @@ return {
       this.config.componentAddress,
       order.triggerPrice,
       order.condition,
-      5000, 
+      5000,
       async (quote: SwapQuote) => {
-        console.log(
-          `[AgentWallet] Order ${orderId} triggered at price ${quote.outputTokens / order.amount}`
-        );
-        // Cancela el monitor antes de ejecutar
+        console.log(`[AgentWallet] Order ${orderId} triggered at price ${quote.outputTokens / order.amount}`);
         this.cancelOrder(orderId);
-        
-       // Mock — no ejecutar swap real
-       if ((this.config.aggrConfig as any)?.mockMode) {
+        if ((this.config.aggrConfig as any)?.mockMode) {
           console.log(`[AgentWallet] MOCK order ${orderId} triggered`);
-        return;
+          return;
         }
-        // FIN MOCK
-
-
         await this.swap({
           fromAsset: order.asset,
           toAsset: order.againstAsset,
@@ -614,225 +665,42 @@ return {
           maxSlippage: order.maxSlippage,
           reason: `conditional order ${orderId} triggered at price ${quote.outputTokens / order.amount}`,
         });
-      }
-      
+      },
     );
 
-    // Guardamos la función de cancelación
     this.activeOrders.set(orderId, cancelWatch);
-
     return orderId;
   }
 
-  // Cancela una orden condicional activa
   cancelOrder(orderId: string): boolean {
     const cancel = this.activeOrders.get(orderId);
-    if (cancel) {
-      cancel();
-      this.activeOrders.delete(orderId);
-      return true;
-    }
-    return false;
+    if (!cancel) return false;
+    cancel();
+    this.activeOrders.delete(orderId);
+    return true;
   }
 
-  // Lista las órdenes activas
   listActiveOrders(): string[] {
     return Array.from(this.activeOrders.keys());
   }
 
-  // Construye el manifiesto de transferencia desde el PolicyVault
+  // ─── Submit ─────────────────────────────────────────────────────────────────
 
-  private buildTransferManifest(
-  to: string,
-  assetAddress: string,
-  amount: number,
-  badgeResourceAddress: string,
-  badgeLocalId: string = "#1#"
-): string {
-  
-   const notarizer = this.config.notarizerAddress ?? RadixClient.getAddress();
-  return `
-CALL_METHOD
-    Address("${notarizer}")
-    "lock_fee"
-    Decimal("2")
-;
-  CALL_METHOD    
-    Address("${this.config.componentAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizer}")
-    "create_proof_of_non_fungibles"
-    Address("${badgeResourceAddress}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${badgeLocalId}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
-CALL_METHOD
-    Address("${this.config.componentAddress}")
-    "transfer"
-    Address("${to}")
-    Decimal("${amount}")
-    Address("${assetAddress}")
-    "transfer"
-    Proof("agent_proof")
-;
-CALL_METHOD
-    Address("${to}")
-    "try_deposit_batch_or_abort"
-    Expression("ENTIRE_WORKTOP")
-    None
-;`;
-}
-
-
-  // Firma y envía un manifiesto a la red Radix
+  /**
+   * Signs and submits a manifest. If the vault's daily fee cap is exhausted, retries once
+   * without the vault fee lock (the agent account pays the whole fee).
+   */
   protected async submitManifest(manifest: string): Promise<string> {
-    return await this.radixClient.submitManifest(manifest);
-  }
-
-
-waitForOwnerApproval(
-  pendingDetails: { to: string; amount: string; asset: string; reason: string },
-  intervalMs: number = 30000
-): () => void {
-  let active = true;
-  let fromStateVersion = 0;
-
-  // Obtener state_version actual antes de arrancar el polling
-  const init = async () => {
     try {
-      const response = await fetch(
-        `${this.networkConfig.gatewayUrl}/stream/transactions`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            affected_global_entities_filter: [this.config.componentAddress],
-            limit_per_page: 1,
-            order: "Desc",
-          })
-        }
-      );
-      const data = await response.json();
-      fromStateVersion = data?.items?.[0]?.state_version ?? 0;
-      console.log(`[AgentWallet] waitForOwnerApproval — starting from state_version: ${fromStateVersion}`);
+      return await this.radixClient.submitManifest(manifest);
     } catch (err) {
-      console.error("[AgentWallet] waitForOwnerApproval init error:", err);
+      if (!isVaultFeeCapError(err)) throw err;
+      const { notarizerAddress, notarizerFeeLock, vaultFeeLock } = this.agentConfig;
+      const fee = String(parseFloat(notarizerFeeLock) + parseFloat(vaultFeeLock));
+      const retry = withoutVaultFeeLock(manifest, notarizerAddress, fee);
+      if (!retry) throw err;
+      console.warn(`[AgentWallet] Vault could not pay its part of the fee (daily cap or low XRD) — retrying with the agent account paying the fee (${fee} XRD locked).`);
+      return await this.radixClient.submitManifest(retry);
     }
-    setTimeout(checkResult, intervalMs);
-  };
-
-  const checkResult = async () => {
-    if (!active) return;
-    try {
-      const response = await fetch(
-        `${this.networkConfig.gatewayUrl}/stream/transactions`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            affected_global_entities_filter: [this.config.componentAddress],
-            limit_per_page: 10,
-            order: "Desc",
-            opt_ins: { manifest_instructions: true }
-          })
-        }
-      );
-      const data = await response.json();
-      const items = data?.items || [];
-
-      // Solo mirar TXs posteriores al inicio del polling
-      const newItems = items.filter((tx: any) => tx.state_version > fromStateVersion);
-
-      for (const tx of newItems) {
-        const instructions = tx.manifest_instructions || "";
-        if (instructions.includes("approve_transfer")) {
-          active = false;
-          this.config.onTransferApproved?.(pendingDetails);
-          return;
-        }
-        if (instructions.includes("reject_transfer")) {
-          active = false;
-          this.config.onTransferRejected?.(pendingDetails);
-          return;
-        }
-      }
-    } catch (err) {
-      console.error("[AgentWallet] waitForOwnerApproval error:", err);
-    }
-    if (active) setTimeout(checkResult, intervalMs);
-  };
-
-  init();
-  return () => { active = false; };
-}
-
-async getWhitelist(): Promise<{ name: string; address: string }[]> {
-  const manifest = `
-CALL_METHOD
-    Address("${this.config.componentAddress}")
-    "get_whitelist"
-;
-`;
-  const response = await fetch(
-    `${this.networkConfig.gatewayUrl}/transaction/preview`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        manifest,
-        start_epoch_inclusive: 1,
-        end_epoch_exclusive: 100,
-        nonce: 1,
-        signer_public_keys: [],
-        notary_public_key: {
-          key_type: "EddsaEd25519",
-          key_hex: "0000000000000000000000000000000000000000000000000000000000000001"
-        },
-        notary_is_signatory: true,
-        tip_percentage: 0,
-        flags: {
-          use_free_credit: true,
-          assume_all_signature_proofs: true,
-          skip_epoch_check: true
-        }
-      })
-    }
-  );
-  const data = await response.json();
-  const output = data?.receipt?.output?.[0]?.programmatic_json;
-  if (!output || !output.elements) return [];
-  return output.elements.map((item: any) => ({
-    name: item.fields?.[0]?.value ?? "",
-    address: item.fields?.[1]?.value ?? "",
-  }));
-}
-
-async getSwapQuote(fromAsset: string, toAsset: string, amount: number): Promise<{ outputTokens: number; price: number }> {
-  if (!this.aggrClient) {
-    throw new Error("[AgentWallet] AGGR not configured. Pass aggrConfig to use swap quotes.");
   }
-  const fromAddress = this.getAssetAddress(fromAsset as any);
-  const toAddress = this.getAssetAddress(toAsset as any);
-  
-  const quote = await this.aggrClient.getSwapQuote(
-    fromAddress,
-    toAddress,
-    amount,
-    this.config.componentAddress
-  );
-  
-  return {
-    outputTokens: quote.outputTokens,
-    price: quote.outputTokens / amount,
-  };
-}
-
-
-
-
 }

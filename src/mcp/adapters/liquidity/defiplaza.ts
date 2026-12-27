@@ -26,6 +26,7 @@ import type {
   RemoveLiquidityParams,
   LiquidityResult,
 } from "../../types";
+import { agentPreamble, vaultProof } from "../../../core/manifests";
 
 // ─── Tipos internos ───────────────────────────────────────────────────────────
 
@@ -256,25 +257,7 @@ console.log("needsCoToken will be:", (shortage === "BaseShortage" && depositingB
     vaultAddress: string;
     notarizerAddress: string;
   }): string {
-    return `CALL_METHOD
-    Address("${p.notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${p.vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${p.notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("AGENT_BADGE_RESOURCE_ADDRESS")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("AGENT_BADGE_LOCAL_ID"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    return `${agentPreamble({ vaultAddress: p.vaultAddress, notarizerAddress: p.notarizerAddress, badgeResourceAddress: "AGENT_BADGE_RESOURCE_ADDRESS", badgeLocalId: "AGENT_BADGE_LOCAL_ID" })}
 CALL_METHOD
     Address("${p.vaultAddress}")
     "transfer_liquidity"
@@ -309,25 +292,7 @@ private buildAddWithCoManifest(p: {
   vaultAddress: string;
   notarizerAddress: string;
 }): string {
-  return `CALL_METHOD
-    Address("${p.notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${p.vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${p.notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("AGENT_BADGE_RESOURCE_ADDRESS")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("AGENT_BADGE_LOCAL_ID"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+  return `${agentPreamble({ vaultAddress: p.vaultAddress, notarizerAddress: p.notarizerAddress, badgeResourceAddress: "AGENT_BADGE_RESOURCE_ADDRESS", badgeLocalId: "AGENT_BADGE_LOCAL_ID" })}
 CLONE_PROOF
     Proof("agent_proof")
     Proof("proof_shortage")
@@ -379,25 +344,7 @@ CALL_METHOD
     vaultAddress: string;
     notarizerAddress: string;
   }): string {
-    return `CALL_METHOD
-    Address("${p.notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${p.vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${p.notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("AGENT_BADGE_RESOURCE_ADDRESS")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("AGENT_BADGE_LOCAL_ID"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    return `${agentPreamble({ vaultAddress: p.vaultAddress, notarizerAddress: p.notarizerAddress, badgeResourceAddress: "AGENT_BADGE_RESOURCE_ADDRESS", badgeLocalId: "AGENT_BADGE_LOCAL_ID" })}
 CALL_METHOD
     Address("${p.vaultAddress}")
     "transfer_liquidity"

@@ -2,6 +2,68 @@
 
 All notable changes to AgentWallet for Radix will be documented here.
 
+## [3.0.0] — 2026-12-27
+
+Requires a **PolicyVault v3** (package `package_rdx1pkt2x4g5897tvnr2z8ruzypqvvw6hue86as0c88tarfq7wscrxfmjp`).
+Vaults created with v1/v2 packages keep their old code and are **not compatible** with this SDK:
+create a new vault and move the funds.
+
+### Contract (PolicyVault v3)
+- Whitelist enforced: `transfer` deposits into the whitelisted account itself and returns nothing,
+  so the funds cannot be redirected by the manifest.
+- Limits on every outflow (`transfer`, `transfer_liquidity`), **per token** with an owner-set default.
+- Daily NFT cap (`transfer_nft_liquidity`) and daily fee cap for `lock_fee` (max 10 XRD per call).
+- `lock_fee`, `burn_nft`, `create_proof_*` are no longer public: agent badge / owner only.
+- `request_action` / `approve_action` / `reject_action` with four kinds: Transfer, WhitelistAdd,
+  SetLimits, Custom. An approved Transfer is deposited by the contract.
+- Owner can add agents (`add_agent`) and deactivate them (`revoke_agent`) without redeploying.
+- Dev fee 0.2 % on fungible outflows (rounded down to the token divisibility).
+- Removed: `transfer_batch`, `transfer_with_owner`, `request_large_transfer`, `get_pending_transfer`,
+  `approve_transfer`, `reject_transfer`, `update_limits`, `reset_daily_cap`.
+
+### Added
+- `core/manifests.ts` — shared manifest pieces: `agentPreamble`, `vaultProof`, and safe
+  `manifestString` / `manifestAddress` / `manifestDecimal` / `manifestLocalId`.
+- `AgentWallet.getLimits(asset)`, `getVaultConfig()`, `getTokenLimits()`, `getPendingAction()`.
+- `AgentWallet.requestTransferApproval()`, `requestWhitelistAdd()`, `requestSetLimits()`,
+  `requestCustomAction()`.
+- Tools `wallet_get_pending_action`, `wallet_request_whitelist_add`, `wallet_request_limits_change`.
+- Config `notarizerFeeLock` (default `"8"`) and `vaultFeeLock` (default `"2"`, `"0"` = the vault never
+  pays fees). Only the fee actually consumed is charged. If the vault's daily fee cap is reached or it
+  lacks XRD for its lock, the transaction is retried once with the agent account paying the whole fee.
+- `RadixClient.submitManifest` previews every transaction and does not submit it if the preview fails,
+  so predictable failures cost no fees.
+- Types `VaultLimits`, `VaultConfig`, `PendingAction`.
+- `scripts/admin` (repo only, not published): signs owner/admin manifests with an encrypted key.
+
+### Changed
+- Every manifest locks the vault fee **with** an agent badge proof (v3 requirement): 2 XRD from the
+  vault (was 8) and 8 XRD from the agent account (was 2).
+- `transfer` checks the whitelist and the limits of the asset before sending; above the
+  per-transaction limit or what is left of today's cap it files an owner approval request.
+- `getConfig(asset)` reads the real per-token limits; `multisigThreshold` equals `maxPerTransaction`
+  (v3 has no separate threshold).
+- Staking: stake / unstake use `transfer_liquidity`, claim uses `transfer_nft_liquidity`.
+- Swaps use `transfer_liquidity`; the AGGR's own calls on the vault are replaced by `deposit_any`.
+- WEFT: supply / withdraw / collateral use `transfer_liquidity`; create CDP gets its empty XRD bucket
+  from the worktop; manage CDP takes the CDP NFT out with `transfer_nft_liquidity`, proves it from the
+  bucket and returns it.
+- Caviar LSU pool: the credit receipt is handled the same way as the WEFT CDP.
+- `wallet_swap` and `wallet_conditional_order` stop before sending when the amount exceeds the vault
+  limits (the contract would reject it and the fee would be lost).
+- `waitForOwnerApproval` watches `approve_action` / `reject_action` in committed transactions only.
+
+### Fixed
+- Manifest injection: reasons and names from the agent are escaped; addresses, amounts and NFT ids
+  are validated before being written into a manifest.
+- Claim used `transfer_nft`, which does not exist in any deployed contract.
+
+### Deprecated
+- `requestLargeTransfer()` → use `requestTransferApproval()`.
+- `getPendingTransfer()` → use `getPendingAction()`.
+
+---
+
 ## [2.0.0] — 2026-05-29
 
 ### Added

@@ -1,0 +1,11 @@
+# REPLACES the whole claimed_entities list of the dApp definition account.
+# Add every entity that must stay verified (one Address(...) per line).
+SET_METADATA
+    Address("${DAPP_DEFINITION}")
+    "claimed_entities"
+    Enum<Metadata::AddressArray>(
+        Array<Address>(
+            Address("${PACKAGE}")
+        )
+    )
+;

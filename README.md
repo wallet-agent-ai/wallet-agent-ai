@@ -13,6 +13,10 @@ over your funds.
 
 The owner defines the rules. The agent operates within them. On-chain, always.
 
+> **v3.0 — new PolicyVault.** SDK 3.x works only with vaults created from the v3 package
+> (`package_rdx1pkt2x4g5897tvnr2z8ruzypqvvw6hue86as0c88tarfq7wscrxfmjp`). Vaults from v1/v2 are not
+> compatible: create a new vault and move your funds. See [Migrating from 2.x](#migrating-from-2x).
+
 **The agent CAN:**
 - ✓ Transfer any assert of the radix net.
 - ✓ Swap tokens via AGGR (Astrolescent or your own private instance)
@@ -20,7 +24,8 @@ The owner defines the rules. The agent operates within them. On-chain, always.
 - ✓ Check vault balance before operating
 
 - New Adds on  V2.0 
-- Stake and Unstake automatic on the first 25 best validators( our algorithm select its and automatic add to whitelist on instantiate moment ). You could check on whitelist if your desired validator isn't included , just whitelist it and use.
+- Stake and Unstake on any validator. In v3 staking is a DeFi outflow: it is bounded by the XRD limits,
+  not by the whitelist, so any validator can be used.
 
 - WEFT  protocol , add liquidity , create CDP , add or remove collateral , borrow.  close CDP , burn badge , all !!!  
 
@@ -37,10 +42,11 @@ The owner defines the rules. The agent operates within them. On-chain, always.
 - MCP tools develop for more easy futures updates and agent workflow.  
 
 **The agent CANNOT:**
-- ✗ Send funds to addresses not in the whitelist
-- ✗ Spend more than the configured limit per operation
+- ✗ Send funds to addresses not in the whitelist (the contract deposits plain transfers itself)
+- ✗ Spend more than the limits of each token — per operation and per day — in any outflow, DeFi included
+- ✗ Move more NFTs per day than the NFT cap, or make the vault pay more fees per day than the fee cap
 - ✗ Access funds beyond what the owner let him on contract
-- ✗ Modify its own permissions
+- ✗ Modify its own permissions: anything above the limits is a request the owner approves or rejects
 
 ---
 
@@ -53,7 +59,7 @@ Receives 2 badges: Agent session badge (AWB) and PolicyVault Owner badge (PVOB)
 ↓
 Agent calls wallet.transfer() / wallet.swap() / wallet.createConditionalOrder()
 ↓
-PolicyVault verifies: valid badge + within spend limit + destination in whitelist
+PolicyVault verifies: active agent badge + within the limits of that token + destination in whitelist (plain transfers)
 ↓
 Transaction executes on Radix — fully auditable on-chain
 
@@ -188,11 +194,17 @@ Fill in:
 
 - **Notarized Account** — The agent notarized account created with the installation and init of these sdk 
 
-- **Max Per Tx** — maximum tokens the agent can send per operation (e.g. 100 XRD)
+- **Default limits** — max per operation and daily cap that apply to every token without limits of its own
+  (e.g. 100 per operation / 250 per day)
 
-- **Multisig Threshold** — maximum tokens the agent and owner can spend together in a single tx
+- **Token limits** (optional) — the same two values for specific tokens (e.g. HUSDC 50 / 200).
+  A limit of 0 blocks that token.
 
-- **Daily Cap** — maximum tokens the agent can spend in a day
+- **Daily NFT cap** — NFTs the agent can take out per day (LP positions, claim NFTs, WEFT CDP, LSU pool receipt)
+
+- **Daily fee cap** — XRD of transaction fees the vault can pay per day (the rest is paid by the agent account)
+
+- **Whitelist** — accounts the agent can send plain transfers to (the agent account is added automatically)
 
 Click **Instantiate** and approve the transaction in your Radix Wallet.
 
@@ -239,7 +251,7 @@ BADGE_RESOURCE_ADDRESS=resource_XXXXXX
 #BADGE_LOCAL_ID normaly is #1# always 
 BADGE_LOCAL_ID="#1#" 
 #OWNER_BADGE_ADDRESS
-# Needed for: transfers above multisig threshold, badge management
+# Informational only — the agent SDK never uses the owner badge
 OWNER_BADGE_ADDRESS=resource_XXX
 
 
@@ -262,7 +274,15 @@ AGGR_TIMEOUT_MS=30000
 | `wallet_transfer` | Transfer tokens to a whitelisted address |
 | `wallet_swap` | Swap tokens via AGGR (requires aggrConfig) |
 | `wallet_conditional_order` | Buy or sell automatically at a target price |
-- V2 versions dont have his tools listed here.  But agent find it automatic. 
+| `wallet_get_config` | Limits of one token (per operation, per day, spent, left), NFT and fee caps, frozen |
+| `wallet_get_whitelist` | Whitelisted recipients |
+| `wallet_get_pending_action` | What is waiting for the owner's approval |
+| `wallet_request_owner_approval` | Request approval for a transfer above the limits |
+| `wallet_request_whitelist_add` | Ask the owner to whitelist a recipient |
+| `wallet_request_limits_change` | Ask the owner to change the limits of a token or the defaults |
+
+Staking, liquidity (Ociswap, Caviar, DefiPlaza, LSU pool) and WEFT lending tools are added by
+`createAgentWalletTools` as well; the agent discovers them automatically.
 
 
 ---
@@ -272,12 +292,40 @@ AGGR_TIMEOUT_MS=30000
 AgentWallet uses a **PolicyVault** smart contract deployed on Radix.
 Every transaction the agent attempts is verified on-chain before execution:
 
-1. **Badge check** — the agent must present a valid session badge (NFT)
-2. **Spend limit** — the amount must not exceed the configured maximum per operation
-3. **Whitelist** — the destination address must be in the approved list
+1. **Badge check** — the agent must present a proof of an **active** agent badge (AWB). The owner can
+   deactivate a badge (`revoke_agent`) or recall and burn it, and add a new agent without redeploying.
+2. **Limits on every outflow** — plain transfers and DeFi outflows (`transfer_liquidity`) count against
+   the per-operation and daily limits **of that token** (its own, or the vault defaults). NFTs taken out
+   count against the daily NFT cap; vault-paid fees against the daily fee cap (max 10 XRD per call).
+3. **Whitelist** — a plain `transfer` only goes to a whitelisted account, and the contract deposits it
+   itself: the transaction cannot redirect the funds.
+4. **Owner approval** — anything above the limits is a request (`request_action`): a transfer, a
+   whitelist addition, a limits change or a custom request. Only the owner badge can approve it.
+5. **Owner only** — withdrawals, freeze, limits, whitelist, badges, NFT burns and vault proofs.
 
 If any check fails, the transaction is rejected by the Radix Engine — not by the SDK.
 This means the rules are enforced at the protocol level, not in application code.
+
+A 0.2 % dev fee is taken from every fungible outflow (rounded down to the token's divisibility).
+
+---
+
+## Migrating from 2.x
+
+1. **Create a new vault** with the v3 package (web or manifest) and move the funds from the old vault
+   (owner `withdraw` / `emergency_withdraw` on the old one). Old vaults keep their old code.
+2. Update `.env.agent` with the new `COMPONENT_ADDRESS` and `BADGE_RESOURCE_ADDRESS`.
+3. Code changes, only if you call the SDK directly:
+   - `getConfig()` → `getConfig(asset)`: limits are per token. `multisigThreshold` now equals
+     `maxPerTransaction`. New: `getLimits(asset)`, `getVaultConfig()`, `getTokenLimits()`.
+   - `requestLargeTransfer()` → `requestTransferApproval()` (old name still works, deprecated).
+   - `getPendingTransfer()` → `getPendingAction()` (four kinds of request; old name still works).
+   - New requests: `requestWhitelistAdd()`, `requestSetLimits()`, `requestCustomAction()`.
+4. Fees: each transaction locks up to 8 XRD from the agent account and 2 XRD from the vault; only what
+   the transaction consumes is charged, the vault being charged first. Change it with
+   `notarizerFeeLock` / `vaultFeeLock` in the `AgentWallet` config (`vaultFeeLock: "0"` = the vault never
+   pays fees). When the vault's daily fee cap is reached or it lacks XRD, the SDK retries with the agent
+   account paying. Every transaction is previewed first and is not submitted if it would fail.
 
 ---
 

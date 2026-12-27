@@ -41,6 +41,7 @@ import type {
   LiquidityResult,
 } from "../../types";
 import { KNOWN_POOLS_REGISTRY, getPool,getTokenDivisibility } from "../../known-pools.js";
+import { agentPreamble, vaultProof } from "../../../core/manifests";
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
 
@@ -322,25 +323,7 @@ export class CaviarQuantaSwapAdapter implements LiquidityProvider {
 
     // ── PASO 5: Manifest — transfer en orden X primero, Y segundo ──
     // bucket_x = tokenX del contrato, bucket_y = tokenY del contrato
-    const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${BADGE_PLACEHOLDER_RESOURCE}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${BADGE_PLACEHOLDER_ID}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
 CLONE_PROOF
     Proof("agent_proof")
     Proof("proof_x")
@@ -430,25 +413,7 @@ CALL_METHOD
       );
     }
 
-    const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${BADGE_PLACEHOLDER_RESOURCE}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${BADGE_PLACEHOLDER_ID}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
 CALL_METHOD
     Address("${vaultAddress}")
     "transfer_nft_liquidity"

@@ -1,0 +1,13 @@
+# Deposits ${AMOUNT} XRD from the admin account into a PolicyVault (public deposit).
+#   --var VAULT=component_rdx1...  --var AMOUNT=30
+CALL_METHOD
+    Address("${ADMIN_ACCOUNT}")
+    "withdraw"
+    Address("${XRD}")
+    Decimal("${AMOUNT}")
+;
+CALL_METHOD
+    Address("${VAULT}")
+    "deposit_batch"
+    Expression("ENTIRE_WORKTOP")
+;

@@ -1,0 +1,17 @@
+{
+  "_comment": "Public mainnet addresses used by the admin manifests as ${NAME}. Not secrets. ADMIN_ACCOUNT and NETWORK are filled in automatically.",
+  "PACKAGE": "package_rdx1pkt2x4g5897tvnr2z8ruzypqvvw6hue86as0c88tarfq7wscrxfmjp",
+  "OWNER_BADGE": "resource_rdx1n2cq66sq6mnh2s9j6t4g5xcag2j7c6th2c6sy4spfx2wputa6f7dhm",
+  "OWNER_BADGE_ID": "#0#",
+  "DAPP_DEFINITION": "account_rdx12x0tunkp3gw94cfer06a067sf87xzrntdnzsxtkfk4hkz6xwj0jh98",
+  "DEV_FEE_COLLECTOR": "component_rdx1cqthd0dqdwvr8ehe98l6d32j97y7m96y8289rvcn6l4lznl5glr3nj",
+  "XRD": "resource_rdx1tknxxxxxxxxxradxrdxxxxxxxxx009923554798xxxxxxxxxradxrd",
+  "PACKAGE_NAME": "Agent Wallet Ai Package V4.0",
+  "PACKAGE_DESCRIPTION": "The agent wallet ai radix package logic V4.0",
+  "ASSET": "resource_rdx1tknxxxxxxxxxradxrdxxxxxxxxx009923554798xxxxxxxxxradxrd",
+  "VAULT_DEFAULT_MAX": "100",
+  "VAULT_DEFAULT_CAP": "250",
+  "VAULT_NFT_CAP": "5",
+  "VAULT_FEE_CAP": "20",
+  "AGENT_NAME": "agent-1"
+}

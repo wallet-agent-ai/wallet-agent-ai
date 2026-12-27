@@ -40,6 +40,7 @@ import type {
   RemoveLiquidityParams,
   LiquidityResult,
 } from "../../types";
+import { agentPreamble, vaultProof } from "../../../core/manifests";
 
 // ─── Constantes mainnet ───────────────────────────────────────────────────────
 
@@ -107,42 +108,36 @@ export class CaviarLsuPoolAdapter implements LiquidityProvider {
     const BADGE_PLACEHOLDER_ID       = "AGENT_BADGE_LOCAL_ID";
     const creditReceiptId = (params as any).creditReceiptId;
 
-    // Si hay credit_receipt existente — añadir a posición existente con proof
+    // Existing credit receipt: it leaves the vault via transfer_nft_liquidity (daily NFT cap),
+    // the proof is made from its bucket, and it goes back to the vault at the end.
     // Si no — primera vez, Enum<0u8>() = None
     const creditReceiptArg = creditReceiptId
       ? `Enum<1u8>(\n    Proof("credit_proof")\n)`
       : `Enum<0u8>()`;
 
     const creditReceiptProofLines = creditReceiptId ? `
+${vaultProof("proof_credit_nft")}
 CALL_METHOD
     Address("${vaultAddress}")
-    "create_proof_of_non_fungibles"
+    "transfer_nft_liquidity"
+    Address("${LSU_POOL_ADDRESS}")
+    Address("${CREDIT_RECEIPT_RESOURCE}")
+    NonFungibleLocalId("${creditReceiptId}")
+    "caviar lsu pool credit receipt"
+    Proof("proof_credit_nft")
+;
+TAKE_NON_FUNGIBLES_FROM_WORKTOP
     Address("${CREDIT_RECEIPT_RESOURCE}")
     Array<NonFungibleLocalId>(NonFungibleLocalId("${creditReceiptId}"))
+    Bucket("credit_bucket")
 ;
-POP_FROM_AUTH_ZONE
+CREATE_PROOF_FROM_BUCKET_OF_ALL
+    Bucket("credit_bucket")
     Proof("credit_proof")
 ;` : "";
 
-    const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${BADGE_PLACEHOLDER_RESOURCE}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${BADGE_PLACEHOLDER_ID}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
+${vaultProof("proof_transfer")}
 CALL_METHOD
     Address("${vaultAddress}")
     "transfer_liquidity"
@@ -150,7 +145,7 @@ CALL_METHOD
     Decimal("${amountA}")
     Address("${tokenAAddress}")
     "caviar lsu pool add liquidity"
-    Proof("agent_proof")
+    Proof("proof_transfer")
 ;
 TAKE_ALL_FROM_WORKTOP
     Address("${tokenAAddress}")
@@ -161,7 +156,10 @@ CALL_METHOD
     "add_liquidity"
     Bucket("lsu_bucket")
     ${creditReceiptArg}
-;
+;${creditReceiptId ? `
+RETURN_TO_WORKTOP
+    Bucket("credit_bucket")
+;` : ""}
 CALL_METHOD
     Address("${vaultAddress}")
     "deposit_any"
@@ -217,25 +215,8 @@ CALL_METHOD
       );
     }
 
-    const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${BADGE_PLACEHOLDER_RESOURCE}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${BADGE_PLACEHOLDER_ID}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
+${vaultProof("proof_transfer")}
 CALL_METHOD
     Address("${vaultAddress}")
     "transfer_liquidity"
@@ -243,19 +224,29 @@ CALL_METHOD
     Decimal("${lpAmount}")
     Address("${lpTokenAddress}")
     "caviar lsu pool remove liquidity"
-    Proof("agent_proof")
+    Proof("proof_transfer")
 ;
 TAKE_ALL_FROM_WORKTOP
     Address("${lpTokenAddress}")
     Bucket("lsulp_bucket")
 ;
+${vaultProof("proof_credit_nft")}
 CALL_METHOD
     Address("${vaultAddress}")
-    "create_proof_of_non_fungibles"
+    "transfer_nft_liquidity"
+    Address("${LSU_POOL_ADDRESS}")
+    Address("${CREDIT_RECEIPT_RESOURCE}")
+    NonFungibleLocalId("${creditReceiptId}")
+    "caviar lsu pool credit receipt"
+    Proof("proof_credit_nft")
+;
+TAKE_NON_FUNGIBLES_FROM_WORKTOP
     Address("${CREDIT_RECEIPT_RESOURCE}")
     Array<NonFungibleLocalId>(NonFungibleLocalId("${creditReceiptId}"))
+    Bucket("credit_bucket")
 ;
-POP_FROM_AUTH_ZONE
+CREATE_PROOF_FROM_BUCKET_OF_ALL
+    Bucket("credit_bucket")
     Proof("credit_proof")
 ;
 CALL_METHOD
@@ -266,6 +257,9 @@ CALL_METHOD
     Enum<1u8>(
         Proof("credit_proof")
     )
+;
+RETURN_TO_WORKTOP
+    Bucket("credit_bucket")
 ;
 CALL_METHOD
     Address("${vaultAddress}")

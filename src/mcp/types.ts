@@ -5,6 +5,9 @@ export interface StakeParams {
   notarizerAddress: string;
   badgeResourceAddress: string;
   badgeLocalId: string;
+  // XRD locked from the agent account / from the vault (vault part counts against its daily fee cap).
+  notarizerFeeLock?: string;
+  vaultFeeLock?: string;
 }
 
 export interface UnstakeParams {
@@ -15,6 +18,9 @@ export interface UnstakeParams {
   notarizerAddress: string;
   badgeResourceAddress: string;
   badgeLocalId: string;
+  // XRD locked from the agent account / from the vault (vault part counts against its daily fee cap).
+  notarizerFeeLock?: string;
+  vaultFeeLock?: string;
 }
 
 export interface ClaimParams {
@@ -25,6 +31,9 @@ export interface ClaimParams {
   notarizerAddress: string;
   badgeResourceAddress: string;
   badgeLocalId: string;
+  // XRD locked from the agent account / from the vault (vault part counts against its daily fee cap).
+  notarizerFeeLock?: string;
+  vaultFeeLock?: string;
 }
 
 export interface StakeResult {

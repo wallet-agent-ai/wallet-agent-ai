@@ -20,23 +20,49 @@ export class RadixClient {
     this.networkId = networkConfig.networkId;
   }
 
-  // Firma y envía un manifiesto a la red Radix
-async submitManifest(manifestString: string): Promise<string> {
-  const currentEpoch = await this.getCurrentEpoch();
-  const transaction = await this.buildTransaction(manifestString, currentEpoch);
-  
-  // Calculamos el intent hash antes de compilar
-  const intentHash = await RadixEngineToolkit.NotarizedTransaction.intentHash(transaction);
-  
-  const compiled = await RadixEngineToolkit.NotarizedTransaction.compile(transaction);
-  await this.submitToGateway(compiled);
-  
-  // Esperamos confirmación usando el intent hash
-  await this.waitForCommit(intentHash.id);
-  
-  return intentHash.id;
-}
+  // Signs and submits a manifest to the Radix network.
+  // The transaction is previewed first: a manifest that would fail is NOT submitted, so a
+  // predictable failure costs nothing (a committed failure still pays its fees, including the
+  // part locked from the PolicyVault, and the vault's daily fee counter does not record it).
+  async submitManifest(manifestString: string): Promise<string> {
+    const currentEpoch = await this.getCurrentEpoch();
 
+    await this.previewOrThrow(manifestString, currentEpoch);
+
+    const transaction = await this.buildTransaction(manifestString, currentEpoch);
+    const intentHash = await RadixEngineToolkit.NotarizedTransaction.intentHash(transaction);
+    const compiled = await RadixEngineToolkit.NotarizedTransaction.compile(transaction);
+    await this.submitToGateway(compiled);
+    await this.waitForCommit(intentHash.id);
+    return intentHash.id;
+  }
+
+  // Gateway preview with the real notary key as signer. Throws with the engine's error message
+  // if the transaction would not succeed.
+  private async previewOrThrow(manifestString: string, currentEpoch: number): Promise<void> {
+    const response = await fetch(`${this.networkConfig.gatewayUrl}/transaction/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        manifest: manifestString,
+        blobs_hex: [],
+        start_epoch_inclusive: currentEpoch,
+        end_epoch_exclusive: currentEpoch + 10,
+        nonce: generateRandomNonce(),
+        signer_public_keys: [],
+        notary_public_key: { key_type: "EddsaEd25519", key_hex: this.privateKey.publicKeyHex() },
+        notary_is_signatory: true,
+        tip_percentage: 0,
+        flags: { use_free_credit: false, assume_all_signature_proofs: false, skip_epoch_check: false },
+      }),
+    });
+    const data = await response.json();
+    const status = data?.receipt?.status;
+    if (status !== "Succeeded") {
+      const reason = data?.receipt?.error_message ?? data?.message ?? JSON.stringify(data).slice(0, 300);
+      throw new Error(`[RadixClient] Preview failed (${status ?? "no receipt"}), transaction NOT submitted: ${reason}`);
+    }
+  }
 
   // Construye la transacción firmada
   private async buildTransaction(

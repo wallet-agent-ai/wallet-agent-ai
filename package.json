@@ -1,6 +1,6 @@
 {
   "name": "wallet-agent-ai",
-  "version": "2.0.4",
+  "version": "3.0.0",
   "description": "Programmable wallet for AI agents on Radix network",
   "repository": {
     "type": "git",
@@ -17,7 +17,8 @@
     "build": "npm run clean && tsc",
     "prepublishOnly": "npm run build",
     "dev": "ts-node src/index.ts",
-    "agent": "tsx src/agent.ts"
+    "agent": "tsx src/agent.ts",
+    "admin": "tsx scripts/admin/admin.ts"
   },
   "keywords": [
     "radix",

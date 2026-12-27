@@ -40,6 +40,7 @@ import type {
   LiquidityResult,
 } from "../../types";
 import { KNOWN_POOLS_REGISTRY, getPool } from "../../known-pools.js";
+import { agentPreamble, vaultProof } from "../../../core/manifests";
 
 // ─── Constantes ───────────────────────────────────────────────────────────────
 
@@ -261,25 +262,7 @@ export class OciswapPrecisionAdapter implements LiquidityProvider {
     // (el vault cobra el royalty y al worktop llegan los effectiveAmounts)
     // Ociswap acepta cualquier cantidad y devuelve el remainder → no necesitamos
     // pasar effectiveAmounts al manifest, TAKE_ALL_FROM_WORKTOP recoge lo que llega.
-    const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${BADGE_PLACEHOLDER_RESOURCE}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${BADGE_PLACEHOLDER_ID}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
 CLONE_PROOF
     Proof("agent_proof")
     Proof("proof_x")
@@ -368,25 +351,7 @@ CALL_METHOD
       );
     }
 
-    const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${BADGE_PLACEHOLDER_RESOURCE}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${BADGE_PLACEHOLDER_ID}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
 CALL_METHOD
     Address("${vaultAddress}")
     "transfer_nft_liquidity"

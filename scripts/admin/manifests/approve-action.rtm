@@ -1,0 +1,12 @@
+# Owner approves the vault's pending action (an approved Transfer is deposited by the contract).
+#   --var VAULT=component_rdx1...  --var VAULT_OWNER_BADGE=resource_rdx1...  (the vault's PVOB, held by the admin account)
+CALL_METHOD
+    Address("${ADMIN_ACCOUNT}")
+    "create_proof_of_amount"
+    Address("${VAULT_OWNER_BADGE}")
+    Decimal("1")
+;
+CALL_METHOD
+    Address("${VAULT}")
+    "approve_action"
+;

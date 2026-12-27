@@ -1,10 +1,11 @@
-// AgentWallet for Radix — Main Entry Point v2.0
+// AgentWallet for Radix — Main Entry Point v3.0 (PolicyVault v3)
 // GPL v3 License — SDK only. Contract is proprietary.
 
 // ─── Core ─────────────────────────────────────────────────────────────────────
 export { AgentWallet } from "./core/AgentWallet";
 export { AGGRClient } from "./core/AGGRClient";
 export { RadixClient } from "./core/RadixClient";
+export { agentPreamble, vaultProof, manifestString, manifestAddress, manifestDecimal } from "./core/manifests";
 
 // ─── Tools v1 — transferencias y swaps ───────────────────────────────────────
 export {
@@ -15,6 +16,9 @@ export {
   createGetQuoteTool,
   createTransferTool,
   createOwnerApprovalTool,
+  createGetPendingActionTool,
+  createRequestWhitelistAddTool,
+  createRequestLimitsChangeTool,
   createSwapTool,
   createConditionalOrderTool,
   createCancelOrderTool,
@@ -53,6 +57,9 @@ export type {
   ConditionalOrder,
   NetworkConfig,
   SupportedAsset,
+  VaultLimits,
+  VaultConfig,
+  PendingAction,
 } from "./types";
 
 // ─── Tipos MCP v2 ─────────────────────────────────────────────────────────────

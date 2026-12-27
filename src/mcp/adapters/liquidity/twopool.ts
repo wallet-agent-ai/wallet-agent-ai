@@ -30,6 +30,7 @@ import type {
   RemoveLiquidityParams,
   LiquidityResult,
 } from "../../types";
+import { agentPreamble, vaultProof } from "../../../core/manifests";
 
 // ─── Tipos internos ───────────────────────────────────────────────────────────
 
@@ -241,25 +242,7 @@ export class TwoPoolAdapter implements LiquidityProvider {
       );
     }
 
-    const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${BADGE_PLACEHOLDER_RESOURCE}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${BADGE_PLACEHOLDER_ID}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
 CLONE_PROOF
     Proof("agent_proof")
     Proof("proof_a")
@@ -332,25 +315,7 @@ CALL_METHOD
     const BADGE_PLACEHOLDER_RESOURCE = "AGENT_BADGE_RESOURCE_ADDRESS";
     const BADGE_PLACEHOLDER_ID       = "AGENT_BADGE_LOCAL_ID";
 
-    const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${BADGE_PLACEHOLDER_RESOURCE}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${BADGE_PLACEHOLDER_ID}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+    const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: BADGE_PLACEHOLDER_RESOURCE, badgeLocalId: BADGE_PLACEHOLDER_ID })}
 CALL_METHOD
     Address("${vaultAddress}")
     "transfer_liquidity"

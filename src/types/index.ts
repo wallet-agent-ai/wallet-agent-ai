@@ -7,22 +7,59 @@ export type NetworkType = "mainnet" | "stokenet" | "localnet";
 export interface AgentWalletConfig {
   // Dirección del componente PolicyVault desplegado en Radix
   componentAddress: string;
-  // Dirección del resource del badge del agente
-  badgeLocalId?: string;        // defaults to "#1#"
-  ownerBadgeAddress?: string;   // for multisig transfers
+  // Local id del badge del agente (AWB) — defaults to "#1#"
+  badgeLocalId?: string;
+  // Resource del badge de owner (PVOB). Informativo: el SDK del agente nunca lo usa para firmar.
+  ownerBadgeAddress?: string;
   notarizerAddress: string;
+  // Dirección del resource del badge del agente (AWB)
   badgeResourceAddress: string;
   // Clave privada del notarizador para firmar transacciones (opcional — si no se provee se lee del keystore)
   notarizerPrivateKey?: string;
   network: NetworkType;
+  // XRD bloqueados de la cuenta del agente en cada TX. Default "8" (solo se cobra lo consumido).
+  notarizerFeeLock?: string;
+  // XRD bloqueados del vault en cada TX (cuentan contra el tope diario de fees del vault).
+  // "0" = el vault no paga fees. Default "2". Si el tope diario se agota, el SDK reintenta sin él.
+  vaultFeeLock?: string;
   // Configuración opcional del AGGR para trading
   aggrConfig?: AGGRConfig;
   onLowFunds?: (warnings: string[]) => void;
   onTransferApproved?: (details: { to: string; amount: string; asset: string; reason: string }) => void;
   onTransferRejected?: (details: { to: string; amount: string; asset: string; reason: string }) => void;
-
-
 }
+
+// ─── PolicyVault v3 ───────────────────────────────────────────────────────────
+
+// Límites de un recurso: los suyos propios o los de por defecto del vault
+export interface VaultLimits {
+  resourceAddress: string;
+  maxPerTransaction: number;
+  dailyCap: number;
+  // Gastado en el día actual (288 épocas desde el primer gasto)
+  spentToday: number;
+  // dailyCap - spentToday (nunca negativo)
+  remainingToday: number;
+  // true si el recurso tiene límites propios; false si usa los de por defecto
+  ownLimits: boolean;
+}
+
+// Configuración general del vault (get_config)
+export interface VaultConfig {
+  defaultMaxPerTransaction: number;
+  defaultDailyCap: number;
+  nftDailyCap: number;
+  feeDailyCap: number;
+  frozen: boolean;
+  activeAgentIds: string[];
+}
+
+// Acción pendiente de aprobación del owner (get_pending_action)
+export type PendingAction =
+  | { kind: "Transfer"; to: string; amount: string; asset: string; reason: string; requestedAtEpoch: string }
+  | { kind: "WhitelistAdd"; name: string; address: string; reason: string }
+  | { kind: "SetLimits"; resource: string | null; maxPerTransaction: string; dailyCap: string; reason: string }
+  | { kind: "Custom"; actionType: string; description: string; payload: string; requestedAtEpoch: string };
 
 // Configuración del AGGR — público (ASTRL) o privado (nuestro)
 export interface AGGRConfig {

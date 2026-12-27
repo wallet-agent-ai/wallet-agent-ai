@@ -24,11 +24,12 @@ async function preflightChecks(
   amount: number,
   asset: string,
   to?: string,
-  recipientName?: string
+  recipientName?: string,
+  mode: "transfer" | "defi" = "transfer"
 ): Promise<{ error: string | null; recipientName?: string }> {
 
-  // 1. Get config and balance
-  const config = await wallet.getConfig();
+  // 1. Limits of THIS asset (PolicyVault v3 has per-token limits) and balance
+  const config = await wallet.getConfig(asset);
   const balance = await wallet.getBalance();
 
   // 2. Frozen — hard stop
@@ -43,11 +44,11 @@ async function preflightChecks(
 
   // 3. XRD balance check — need enough for fees
   const MIN_XRD_FOR_FEES = 10;
-const xrdBalance =
-  balance.resources?.find((r: any) => r.symbol === "XRD")?.amount ??
-  (balance.balances as any)["XRD"] ??
-  0;
-const xrdNeeded = asset === "XRD" ? amount + MIN_XRD_FOR_FEES : MIN_XRD_FOR_FEES;
+  const xrdBalance =
+    balance.resources?.find((r: any) => r.symbol === "XRD")?.amount ??
+    (balance.balances as any)["XRD"] ??
+    0;
+  const xrdNeeded = asset === "XRD" ? amount + MIN_XRD_FOR_FEES : MIN_XRD_FOR_FEES;
 
   if (xrdBalance < xrdNeeded) {
     return {
@@ -59,13 +60,12 @@ const xrdNeeded = asset === "XRD" ? amount + MIN_XRD_FOR_FEES : MIN_XRD_FOR_FEES
   }
 
   // 4. Asset balance check — search by resourceAddress OR symbol
-const assetBalance =
-  balance.resources?.find(
-    (r: any) => r.resourceAddress === asset || r.symbol === asset
-  )?.amount ??
-  (balance.balances as any)[asset] ??
-  0;
-
+  const assetBalance =
+    balance.resources?.find(
+      (r: any) => r.resourceAddress === asset || r.symbol === asset
+    )?.amount ??
+    (balance.balances as any)[asset] ??
+    0;
 
   if (assetBalance < amount) {
     return {
@@ -76,12 +76,13 @@ const assetBalance =
     };
   }
 
-  // 5. Daily cap check
-  if (amount > config.dailyCap) {
+  // 5. Limits. Transfers above the limits become an owner approval request (wallet.transfer does
+  //    it). DeFi operations (swaps, orders) cannot be approved: the contract refuses them.
+  if (mode === "defi" && (amount > config.maxPerTransaction || amount > config.remainingToday)) {
     return {
       error: JSON.stringify({
         success: false,
-        error: `Amount ${amount} ${asset} exceeds the daily cap of ${config.dailyCap}. STOP — this operation cannot be completed today. Do not split the transfer. Notify the user.`,
+        error: `Amount ${amount} ${asset} exceeds the vault limits for ${asset}: max ${config.maxPerTransaction} per transaction, ${config.remainingToday} left today (daily cap ${config.dailyCap}). STOP — do not split the operation. Notify the user; the owner can raise the limits (wallet_request_limits_change files the request).`,
       })
     };
   }
@@ -123,7 +124,9 @@ export function createTransferTool(wallet: AgentWallet): AgentTool {
       IMPORTANT: You must provide BOTH the recipient name AND address exactly as they appear in the whitelist.
       Both must match — if either is wrong the transfer will be rejected.
       Never split a transfer into multiple transactions.
-      If the amount exceeds the multisig threshold, owner approval will be requested automatically — do not retry.`,
+      The vault keeps a 0.2% fee: the recipient receives amount × 0.998.
+      If the amount exceeds the per-transaction limit of that asset, or what is left of today's cap,
+      owner approval is requested automatically — do not retry.`,
     parameters: {
       type: "object",
       properties: {
@@ -157,29 +160,8 @@ export function createTransferTool(wallet: AgentWallet): AgentTool {
         const preflight = await preflightChecks(wallet, p.amount, p.asset, p.to, p.recipientName);
         if (preflight.error) return preflight.error;
 
-        const config = await wallet.getConfig();
-
-        // ── Max per transaction OR multisig threshold — request owner approval ──
-        // Both cases submit a pending action and STOP — never retry or split.
-        if (p.amount > config.maxPerTransaction || p.amount > config.multisigThreshold) {
-          const result = await wallet.requestLargeTransfer({
-            to: p.to,
-            amount: p.amount,
-            asset: p.asset,
-            reason: p.reason,
-          });
-          wallet.waitForOwnerApproval(
-            { to: result.to, amount: String(result.amount), asset: result.asset, reason: result.reason },
-            30000
-          );
-          return JSON.stringify({
-            success: true,
-            pending: true,
-            message: `Transfer of ${p.amount} ${p.asset} to ${preflight.recipientName} (${p.to}) requires owner approval. The request has been submitted successfully. The owner must go to the web dashboard and approve it. You will be notified when approved or rejected. STOP — do not retry or split.`,
-          });
-        }
-
-        // ── Normal transfer — truncate amount to token divisibility to avoid InvalidAmount in take_dev_fee ──
+        // ── Transfer — truncate amount to token divisibility. wallet.transfer itself requests owner
+        //    approval when the amount exceeds the limits of this asset.
         const assetAddress = wallet.getAssetAddress(p.asset as any);
         const div = getTokenDivisibility(assetAddress);
         const factor = Math.pow(10, div);
@@ -194,7 +176,7 @@ export function createTransferTool(wallet: AgentWallet): AgentTool {
           return JSON.stringify({
             success: false,
             pending: true,
-            message: `Large transfer detected. Owner approval required — check the web dashboard. STOP — do not split or retry this transfer.`,
+            message: `Transfer of ${result.amount} ${result.asset} to ${preflight.recipientName} (${result.to}) exceeds the vault limits for this asset, so an owner approval request was submitted. The owner must approve it in the web dashboard; you will be notified. STOP — do not split or retry this transfer.`,
           });
         }
 
@@ -259,7 +241,10 @@ If the user says "sell all" or "todo" call wallet_balance ONCE to get the amount
       p.maxSlippage = p.maxSlippage ? parseFloat(p.maxSlippage as any) : 0.5;
 
       try {
-        // ── Execute swap — vault contract handles all validations ──
+        // ── Limits and balances first: a swap above the vault limits fails on-chain and costs fees ──
+        const preflight = await preflightChecks(wallet, p.amount, p.fromAsset, undefined, undefined, "defi");
+        if (preflight.error) return preflight.error;
+
         const result = await wallet.swap(p);
     
 
@@ -328,7 +313,7 @@ export function createConditionalOrderTool(wallet: AgentWallet): AgentTool {
       const p = params as ConditionalOrder;
       try {
         // ── Safety checks ──
-        const preflight = await preflightChecks(wallet, p.amount, p.asset);
+        const preflight = await preflightChecks(wallet, p.amount, p.asset, undefined, undefined, "defi");
         if (preflight.error) return preflight.error;
 
         const orderId = await wallet.createConditionalOrder(p);
@@ -390,10 +375,11 @@ export function createBalanceTool(wallet: AgentWallet): AgentTool {
 export function createOwnerApprovalTool(wallet: AgentWallet): AgentTool {
   return {
     name: "wallet_request_owner_approval",
-    description: `Request owner approval for a transfer that exceeds the multisig threshold.
-      Use this tool when wallet_transfer fails because the amount is too large.
+    description: `Request owner approval for a transfer that exceeds the vault limits of that asset.
+      wallet_transfer already does this automatically; use this tool only if the user explicitly asks
+      to file an approval request. The destination must be in the whitelist.
       The owner will be notified and must approve the transaction from the web dashboard.
-      Do NOT use this without first trying wallet_transfer.
+      Only one request can be pending at a time.
       IMPORTANT: Never retry after requesting approval — wait for owner response.`,
     parameters: {
       type: "object",
@@ -425,12 +411,16 @@ export function createOwnerApprovalTool(wallet: AgentWallet): AgentTool {
         reason: string;
       };
       try {
-        const result = await wallet.requestLargeTransfer({
+        const result = await wallet.requestTransferApproval({
           to: p.to,
           amount: p.amount,
           asset: p.asset,
           reason: p.reason,
         });
+        wallet.waitForOwnerApproval(
+          { to: result.to, amount: String(result.amount), asset: result.asset, reason: result.reason },
+          30000
+        );
 
         console.log(
           `[AgentWallet] Owner approval required for transfer of ${result.amount} ${result.asset} to ${result.to}. Reason: ${result.reason}`
@@ -439,7 +429,7 @@ export function createOwnerApprovalTool(wallet: AgentWallet): AgentTool {
         return JSON.stringify({
           success: false,
           pending: true,
-          message: `Large transfer requested. Amount: ${result.amount} ${result.asset} to ${result.to}. Owner approval required — please go to the web dashboard and approve the pending transaction. STOP — do not retry or attempt alternatives.`,
+          message: `Transfer approval requested. Amount: ${result.amount} ${result.asset} to ${result.to}. Owner approval required — please go to the web dashboard and approve the pending transaction. STOP — do not retry or attempt alternatives.`,
           details: result,
         });
       } catch (error) {
@@ -456,23 +446,35 @@ export function createOwnerApprovalTool(wallet: AgentWallet): AgentTool {
 export function createGetConfigTool(wallet: AgentWallet): AgentTool {
   return {
     name: "wallet_get_config",
-    description: `Get the current PolicyVault configuration.
-      Use this tool to check spending limits before attempting a transfer.
-      Returns max per transaction, multisig threshold, daily cap and frozen status.
+    description: `Get the PolicyVault limits for one asset and the vault status.
+      Limits are per token: each asset has its own max per transaction and daily cap, or the vault defaults.
+      Returns max per transaction, daily cap, spent today, left today, whether the asset has its own limits,
+      the daily NFT cap, the daily fee cap and the frozen status.
 Call this only when the user explicitly asks about limits, config, or vault status.
 Do NOT call this automatically before transfers or swaps — those tools handle their own checks internally.`,
     parameters: {
       type: "object",
-      properties: {},
+      properties: {
+        asset: {
+          type: "string",
+          description: "Asset symbol (XRD, HUSDC...) or resource address. Default XRD.",
+        },
+      },
       required: [],
     },
-    call: async (): Promise<string> => {
+    call: async (params: unknown): Promise<string> => {
+      const p = (params ?? {}) as { asset?: string };
+      const asset = p.asset || "XRD";
       try {
-        const config = await wallet.getConfig();
+        const config = await wallet.getConfig(asset);
         return JSON.stringify({
           success: true,
           config,
-          message: `Max per transaction: ${config.maxPerTransaction}, Multisig threshold: ${config.multisigThreshold}, Daily cap: ${config.dailyCap}, Frozen: ${config.frozen}`,
+          message:
+            `${asset}: max per transaction ${config.maxPerTransaction}, daily cap ${config.dailyCap}, ` +
+            `spent today ${config.spentToday}, left today ${config.remainingToday} ` +
+            `(${config.ownLimits ? "own limits" : "vault default limits"}). ` +
+            `Daily NFT cap: ${config.nftDailyCap}. Daily fee cap: ${config.feeDailyCap} XRD. Frozen: ${config.frozen}.`,
         });
       } catch (error) {
         return JSON.stringify({
@@ -484,9 +486,107 @@ Do NOT call this automatically before transfers or swaps — those tools handle 
   };
 }
 
+// Pending action tool — what is waiting for the owner
+export function createGetPendingActionTool(wallet: AgentWallet): AgentTool {
+  return {
+    name: "wallet_get_pending_action",
+    description: `Check whether a request is waiting for the owner's approval (transfer, whitelist addition,
+      limits change or custom request). Only one can be pending at a time.
+      Use it when the user asks about pending approvals, or before filing a new request.`,
+    parameters: { type: "object", properties: {}, required: [] },
+    call: async (): Promise<string> => {
+      try {
+        const pending = await wallet.getPendingAction();
+        if (!pending) {
+          return JSON.stringify({ success: true, pending: null, message: "Nothing is waiting for owner approval." });
+        }
+        return JSON.stringify({
+          success: true,
+          pending,
+          message: `Waiting for owner approval: ${JSON.stringify(pending)}`,
+        });
+      } catch (error) {
+        return JSON.stringify({ success: false, error: `Error getting pending action: ${error}` });
+      }
+    },
+  };
+}
 
+// Whitelist request tool — ask the owner to add a destination
+export function createRequestWhitelistAddTool(wallet: AgentWallet): AgentTool {
+  return {
+    name: "wallet_request_whitelist_add",
+    description: `Ask the owner to add an account to the vault whitelist (needed before wallet_transfer can send to it).
+      The owner approves or rejects it in the web dashboard. Only one request can be pending at a time.
+      Only use it when the user explicitly asks to add a recipient. Never retry — wait for the owner.`,
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Name for the recipient, as it will appear in the whitelist" },
+        address: { type: "string", description: "Radix account address (account_rdx1...)" },
+        reason: { type: "string", description: "Why this recipient is needed" },
+      },
+      required: ["name", "address", "reason"],
+    },
+    call: async (params: unknown): Promise<string> => {
+      const p = params as { name: string; address: string; reason: string };
+      try {
+        const txId = await wallet.requestWhitelistAdd(p);
+        return JSON.stringify({
+          success: true,
+          pending: true,
+          txId,
+          message: `Request to whitelist ${p.name} (${p.address}) submitted. The owner must approve it in the web dashboard. STOP — do not retry.`,
+        });
+      } catch (error) {
+        return JSON.stringify({ success: false, error: `Error requesting whitelist addition: ${error}. STOP — do not retry.` });
+      }
+    },
+  };
+}
 
-
+// Limits request tool — ask the owner to change the limits of one asset (or the defaults)
+export function createRequestLimitsChangeTool(wallet: AgentWallet): AgentTool {
+  return {
+    name: "wallet_request_limits_change",
+    description: `Ask the owner to change the spending limits of one asset, or the vault default limits
+      (used by every asset without its own limits). The owner approves or rejects it in the web dashboard.
+      daily_cap must be >= max_per_transaction. Only use it when the user explicitly asks. Never retry.`,
+    parameters: {
+      type: "object",
+      properties: {
+        asset: { type: "string", description: "Asset symbol or resource address. Omit to change the default limits." },
+        maxPerTransaction: { type: "number", description: "New max per transaction (0 blocks the asset)" },
+        dailyCap: { type: "number", description: "New daily cap (>= maxPerTransaction)" },
+        reason: { type: "string", description: "Why the change is needed" },
+      },
+      required: ["maxPerTransaction", "dailyCap", "reason"],
+    },
+    call: async (params: unknown): Promise<string> => {
+      const p = params as { asset?: string; maxPerTransaction: number; dailyCap: number; reason: string };
+      try {
+        if (p.dailyCap < p.maxPerTransaction) {
+          return JSON.stringify({ success: false, error: "dailyCap must be >= maxPerTransaction. Ask the user for valid values." });
+        }
+        const txId = await wallet.requestSetLimits({
+          asset: p.asset || null,
+          maxPerTransaction: p.maxPerTransaction,
+          dailyCap: p.dailyCap,
+          reason: p.reason,
+        });
+        const target = p.asset ? p.asset : "the default limits";
+        return JSON.stringify({
+          success: true,
+          pending: true,
+          txId,
+          message: `Request to set ${target} to max ${p.maxPerTransaction} per transaction / ${p.dailyCap} per day submitted. The owner must approve it in the web dashboard. STOP — do not retry.`,
+        });
+      } catch (error) {
+        return JSON.stringify({ success: false, error: `Error requesting limits change: ${error}. STOP — do not retry.` });
+      }
+    },
+  };
+}
 
 // Export all tools together — agent adds them all at once
 export function createAgentWalletTools(wallet: AgentWallet): AgentTool[] {
@@ -502,6 +602,9 @@ export function createAgentWalletTools(wallet: AgentWallet): AgentTool[] {
     createBalanceTool(wallet),
     createTransferTool(wallet),
     createOwnerApprovalTool(wallet),
+    createGetPendingActionTool(wallet),
+    createRequestWhitelistAddTool(wallet),
+    createRequestLimitsChangeTool(wallet),
     createSwapTool(wallet),
     createConditionalOrderTool(wallet),
     createCancelOrderTool(wallet),

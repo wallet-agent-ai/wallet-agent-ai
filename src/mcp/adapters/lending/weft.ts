@@ -23,6 +23,7 @@
 import type { LiquidityResult, MCPToolResult } from "../../types";
 import { mcpOk, mcpError } from "../../types";
 import { safeDecimal,safeDecimalCeil } from "../../../tools/utils.js";
+import { agentPreamble, vaultProof } from "../../../core/manifests";
 
 // ─── Constantes por red ───────────────────────────────────────────────────────
 
@@ -246,31 +247,6 @@ function resolveTokenList(
 
 // ─── Helper: fee lock base ────────────────────────────────────────────────────
 
-function feeLock(notarizerAddress: string, vaultAddress: string): string {
-  return `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;`;
-}
-
-function agentProof(notarizerAddress: string, badgeResourceAddress: string, badgeLocalId: string): string {
-  return `CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${badgeResourceAddress}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${badgeLocalId}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;`;
-}
-
 // ─── 1. SUPPLY — depositar en lending pool ────────────────────────────────────
 // Llama a "deposit" en el lending pool.
 // Devuelve w2-tokens (Deposit Units) al vault.
@@ -288,11 +264,10 @@ export async function weftSupply(params: WeftSupplyParams): Promise<LiquidityRes
 
   const safeAmount = safeDecimal(amount, tokenAddress);
 
-  const manifest = `${feeLock(notarizerAddress, vaultAddress)}
-${agentProof(notarizerAddress, badgeResourceAddress, badgeLocalId)}
+  const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: badgeResourceAddress, badgeLocalId: badgeLocalId })}
 CALL_METHOD
     Address("${vaultAddress}")
-    "transfer"
+    "transfer_liquidity"
     Address("${addrs.lendingPool}")
     Decimal("${safeAmount}")
     Address("${tokenAddress}")
@@ -331,11 +306,10 @@ export async function weftWithdraw(params: WeftWithdrawParams): Promise<Liquidit
   // Truncar a los decimales seguros según el token
   const safeAmount = safeDecimal(amount, depositUnitAddress);
 
-  const manifest = `${feeLock(notarizerAddress, vaultAddress)}
-${agentProof(notarizerAddress, badgeResourceAddress, badgeLocalId)}
+  const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: badgeResourceAddress, badgeLocalId: badgeLocalId })}
 CALL_METHOD
     Address("${vaultAddress}")
-    "transfer"
+    "transfer_liquidity"
     Address("${addrs.lendingPool}")
     Decimal("${safeAmount}")
     Address("${depositUnitAddress}")
@@ -395,9 +369,8 @@ export async function weftCreateCdp(params: WeftCreateCdpParams): Promise<Liquid
     ? "resource_tdx_2_1tknxxxxxxxxxradxrdxxxxxxxxx009923554798xxxxxxxxxtfd2jc"
     : "resource_rdx1tknxxxxxxxxxradxrdxxxxxxxxx009923554798xxxxxxxxxradxrd";
 
-  // Clones del proof — uno para XRD vacío + uno por cada colateral
+  // Proof clones — one per collateral transfer
   const proofClones = [
-    `CLONE_PROOF Proof("agent_proof") Proof("proof_xrd_empty");`,
     ...resolvedCollaterals.map((_, i) =>
       `CLONE_PROOF Proof("agent_proof") Proof("proof_col_${i}");`
     ),
@@ -409,7 +382,7 @@ export async function weftCreateCdp(params: WeftCreateCdpParams): Promise<Liquid
     const safeAmount = safeDecimal(c.amount, c.tokenAddress);
     return `CALL_METHOD
     Address("${vaultAddress}")
-    "transfer"
+    "transfer_liquidity"
     Address("${addrs.lendingMarket}")
     Decimal("${safeAmount}")
     Address("${c.tokenAddress}")
@@ -439,18 +412,9 @@ TAKE_ALL_FROM_WORKTOP
     ? `Enum<1u8>(\n        "${cdpName}"\n    )`
     : `Enum<1u8>(\n        "agentWallet_${Date.now()}"\n    )`;
 
-  const manifest = `${feeLock(notarizerAddress, vaultAddress)}
-${agentProof(notarizerAddress, badgeResourceAddress, badgeLocalId)}
+  const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: badgeResourceAddress, badgeLocalId: badgeLocalId })}
 ${proofClones}
-CALL_METHOD
-    Address("${vaultAddress}")
-    "transfer"
-    Address("${addrs.lendingMarket}")
-    Decimal("0")
-    Address("${xrdAddress}")
-    "xrd empty"
-    Proof("proof_xrd_empty")
-;
+# Empty XRD bucket for create_cdp: TAKE_FROM_WORKTOP with amount 0 creates one (no vault call needed).
 TAKE_FROM_WORKTOP
     Address("${xrdAddress}")
     Decimal("0")
@@ -525,14 +489,26 @@ export async function weftManageCdp(params: WeftManageCdpParams): Promise<Liquid
       ).join("\n")
     : "";
 
-  // Proof del CDP NFT del vault
-  const cdpProofLines = `CALL_METHOD
+  // CDP proof. In PolicyVault v3 the vault's create_proof_* methods are owner-only, so the CDP NFT
+  // leaves through transfer_nft_liquidity (counts against the daily NFT cap), the proof is made
+  // from that bucket, and the NFT is returned to the vault at the end of the manifest.
+  const cdpProofLines = `${vaultProof("proof_cdp_nft")}
+CALL_METHOD
     Address("${vaultAddress}")
-    "create_proof_of_non_fungibles"
+    "transfer_nft_liquidity"
+    Address("${addrs.lendingMarket}")
+    Address("${addrs.cdpResource}")
+    NonFungibleLocalId("${cdpId}")
+    "manage cdp ${cdpId}"
+    Proof("proof_cdp_nft")
+;
+TAKE_NON_FUNGIBLES_FROM_WORKTOP
     Address("${addrs.cdpResource}")
     Array<NonFungibleLocalId>(NonFungibleLocalId("${cdpId}"))
+    Bucket("cdp_bucket")
 ;
-POP_FROM_AUTH_ZONE
+CREATE_PROOF_FROM_BUCKET_OF_ALL
+    Bucket("cdp_bucket")
     Proof("cdp_proof")
 ;`;
 
@@ -544,7 +520,7 @@ POP_FROM_AUTH_ZONE
     const safeAmount = safeDecimal(c.amount, c.tokenAddress);
     return `CALL_METHOD
     Address("${vaultAddress}")
-    "transfer"
+    "transfer_liquidity"
     Address("${addrs.lendingMarket}")
     Decimal("${safeAmount}")
     Address("${c.tokenAddress}")
@@ -570,7 +546,7 @@ const safeAmount = safeDecimalCeil(
 
     return `CALL_METHOD
     Address("${vaultAddress}")
-    "transfer"
+    "transfer_liquidity"
     Address("${addrs.lendingMarket}")
     Decimal("${safeAmount}")
     Address("${r.tokenAddress}")
@@ -606,8 +582,7 @@ TAKE_ALL_FROM_WORKTOP
       ).join(",\n        ")}\n    )`
     : `Map<Address, Decimal>()`;
 
-  const manifest = `${feeLock(notarizerAddress, vaultAddress)}
-${agentProof(notarizerAddress, badgeResourceAddress, badgeLocalId)}
+  const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: badgeResourceAddress, badgeLocalId: badgeLocalId })}
 ${proofClones}
 ${cdpProofLines}
 ${addColTransfers}
@@ -622,6 +597,9 @@ CALL_METHOD
     ${repayBuckets}
     ${removeMap}
     Map<Address, Array>()
+;
+RETURN_TO_WORKTOP
+    Bucket("cdp_bucket")
 ;
 CALL_METHOD
     Address("${vaultAddress}")
@@ -663,25 +641,7 @@ export async function weftBurnCdp(params: WeftBurnCdpParams): Promise<LiquidityR
   // Solo necesita el NFT del CDP como Bucket.
   // El CDP debe estar vacío (sin colateral ni deuda) para poder quemar.
 
-  const manifest = `CALL_METHOD
-    Address("${notarizerAddress}")
-    "lock_fee"
-    Decimal("2")
-;
-CALL_METHOD
-    Address("${vaultAddress}")
-    "lock_fee"
-    Decimal("8")
-;
-CALL_METHOD
-    Address("${notarizerAddress}")
-    "create_proof_of_non_fungibles"
-    Address("${badgeResourceAddress}")
-    Array<NonFungibleLocalId>(NonFungibleLocalId("${badgeLocalId}"))
-;
-POP_FROM_AUTH_ZONE
-    Proof("agent_proof")
-;
+  const manifest = `${agentPreamble({ vaultAddress: vaultAddress, notarizerAddress: notarizerAddress, badgeResourceAddress: badgeResourceAddress, badgeLocalId: badgeLocalId })}
 CALL_METHOD
     Address("${vaultAddress}")
     "transfer_nft_liquidity"
